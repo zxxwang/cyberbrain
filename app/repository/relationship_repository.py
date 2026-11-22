@@ -18,6 +18,7 @@ profile 是"我认识的这个人"：对话中对方主动提到的、稳定的�
 兼容旧格式：Value 是纯字符串 "关系类型，描述" 时，按 kind=human 解析。
 """
 import json
+import re
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -30,7 +31,7 @@ KINDS = (KIND_HUMAN, KIND_AGENT)
 # 个人信息的受控槽位：只有这些属性会写进 profile。对话里高频出现，靠固定槽位才能可靠地去重和更新
 PROFILE_SLOTS = (
     "姓名", "称呼", "年龄", "生日", "住址", "籍贯", "职业", "单位", "职位",
-    "家庭成员", "健康状况", "过敏与禁忌", "长期偏好", "忌讳", "重要日期", "习惯",
+    "婚恋状况", "家庭成员", "健康状况", "过敏与禁忌", "长期偏好", "忌讳", "重要日期", "习惯",
 )
 # 同一槽位允许有多个值（家庭成员、过敏与禁忌、长期偏好、忌讳、习惯、重要日期是列表型）
 LIST_SLOTS = {"家庭成员", "过敏与禁忌", "长期偏好", "忌讳", "习惯", "重要日期"}
@@ -62,8 +63,63 @@ def _parse(raw: Optional[str]) -> Optional[Dict]:
             "profile": {}}
 
 
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_int(text: str) -> Optional[int]:
+    """'三十五' -> 35，'一百零二' -> 102，'35' -> 35；认不出返回 None（只处理年龄这类小整数）"""
+    if text.isdigit():
+        return int(text)
+    if not text or any(ch not in _CN_DIGITS and ch not in "十百" for ch in text):
+        return None
+    total, num = 0, 0
+    for ch in text:
+        if ch in _CN_DIGITS:
+            num = _CN_DIGITS[ch]
+        else:  # 十 / 百
+            total += (num or 1) * (10 if ch == "十" else 100)
+            num = 0
+    return total + num
+
+
+def normalize_fact(slot: str, value: str) -> Optional[str]:
+    """
+    按栏目检查并统一一个值的写法；不是这个栏目该有的值返回 None（丢弃）。
+    写入时用它去重（"35岁"和"三十五"是同一个值），读出给提示词时也过一遍，旧数据里不合格的值不再展示。
+    - 年龄：一个岁数（"35岁"）或出生年份（"1990年生"）
+    - 生日：几月几日（"3月12日"）；"72岁生日那天"这种是在说某一天发生的事，不是生日
+    其他栏目只去掉首尾空白和句末标点
+    """
+    value = (value or "").strip().strip("。，,.；;！!")
+    if not value:
+        return None
+    if slot == "年龄":
+        m = re.search(r"((?:19|20)\d{2})\s*年", value)
+        if m:
+            return f"{m.group(1)}年生"
+        m = re.fullmatch(r"([0-9零〇一二两三四五六七八九十百]+)\s*(?:岁|周岁)?(?:了|左右)?", value)
+        n = _cn_to_int(m.group(1)) if m else None
+        return f"{n}岁" if n is not None and 0 < n < 130 else None
+    if slot == "生日":
+        if "岁" in value:
+            return None
+        m = re.search(r"(农历)?\s*([0-9零〇一二三四五六七八九十]+)\s*月\s*([0-9零〇一二三四五六七八九十]+)\s*[日号]?", value)
+        if not m:
+            m2 = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})", value)
+            return f"{int(m2.group(1))}月{int(m2.group(2))}日" if m2 else None
+        month, day = _cn_to_int(m.group(2)), _cn_to_int(m.group(3))
+        if not (month and day and 1 <= month <= 12 and 1 <= day <= 31):
+            return None
+        return f"{m.group(1) or ''}{month}月{day}日"
+    return value
+
+
 def format_profile(profile: Optional[Dict]) -> str:
-    """profile → 给提示词用的几行文本，如 "- 住址：北京（2026-11 他自己说的）"；空返回空字符串"""
+    """
+    profile → 给提示词用的几行文本，如 "- 住址：上海"；空返回空字符串。
+    展示规范化后的 value，不用 text：text 常是对方的原话（"我有男朋友"），放在"我对某某的了解"下面，
+    "我"会被读成 agent 自己
+    """
     if not profile:
         return ""
     lines = []
@@ -73,9 +129,9 @@ def format_profile(profile: Optional[Dict]) -> str:
             continue
         values = fact if isinstance(fact, list) else [fact]
         for v in values:
-            text = (v or {}).get("text") or (v or {}).get("value") or ""
-            if text:
-                lines.append(f"- {slot}：{text}")
+            value = normalize_fact(slot, (v or {}).get("value") or "")
+            if value:
+                lines.append(f"- {slot}：{value}")
     return "\n".join(lines)
 
 
@@ -87,13 +143,14 @@ def _merge_facts(existing: List[Dict], incoming: List[Dict], slot: str) -> List[
     - 单值槽位：新值替换，旧值进 history（保留旧值、时间和来源，可以回答"他以前住哪"）
     """
     now = datetime.now().isoformat()
+    incoming = [{**f, "value": v} for f in incoming if (v := normalize_fact(slot, f.get("value") or ""))]
     if slot in LIST_SLOTS:
         out = list(existing)
         for new in incoming:
             value = (new.get("value") or "").strip()
             if not value:
                 continue
-            same = next((e for e in out if (e.get("value") or "").strip() == value), None)
+            same = next((e for e in out if normalize_fact(slot, e.get("value") or "") == value), None)
             if same:
                 same["mentions"] = int(same.get("mentions", 1)) + 1
                 same["last_confirmed_at"] = now
@@ -108,7 +165,7 @@ def _merge_facts(existing: List[Dict], incoming: List[Dict], slot: str) -> List[
         if not value:
             continue
         current = out[-1] if out else None
-        if current and (current.get("value") or "").strip() == value:
+        if current and normalize_fact(slot, current.get("value") or "") == value:
             current["mentions"] = int(current.get("mentions", 1)) + 1
             current["last_confirmed_at"] = now
             continue

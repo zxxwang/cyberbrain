@@ -39,6 +39,16 @@ STATE_RANGE = {"mood": (-1.0, 1.0), "stress": (0.0, 1.0), "energy": (0.0, 1.0)}
 DEFAULT_BASELINE = {"mood": 0.0, "stress": 0.3, "energy": 0.7}
 
 
+_WEEKDAYS = "一二三四五六日"
+
+
+def now_line() -> str:
+    """此刻的日期、星期、时刻，作为事实交给各个判断和对话环节（"明天""周六"都要靠它落到具体日期）。
+    用 datetime.now()：线上是真实时间，仿真里被模拟时钟替换"""
+    now = datetime.now()
+    return f"现在是 {now.strftime('%Y年%m月%d日')} 星期{_WEEKDAYS[now.weekday()]} {now.strftime('%H:%M')}"
+
+
 def format_state_lines(state: Dict[str, float], prefix: str = "") -> List[str]:
     """整体状态 → 提示词里的三行，带刻度：心情的范围是 -1 ~ 1，不标出来模型分不清 0.2 是好是坏"""
     return [
@@ -552,12 +562,28 @@ class SubjectivityService:
         now = datetime.now()
         # target_person 必须是关系表里的名字，否则无法据此主动联系对方
         from app.repository.relationship_repository import relationship_repository
+        from app.service.persona_manager import persona_manager
+        from app.service.prefrontal_lobe_memory import prefrontal_lobe_memory
         people = await relationship_repository.load_all(agent_id)
-        people_str = "、".join(f"{n}（{r['relationship']}）" for n, r in people.items()) or "（无）"
+        # 念头因人而异：同样的处境，不同性格冒出的念头不同；想到某人时，冒出什么取决于和这个人的关系。
+        # 只给处境时，念头只是在复述处境里的事（实测一个角色 4 天 88 条念头有 86 条是同一件事的变体），
+        # 人设里写的"想联系她时会先找个由头"这类行为永远产生不出来
+        people_str = "\n".join(
+            f"                    - {n}（{r['relationship']}）：{r.get('description') or ''}" for n, r in people.items()
+        ) or "                    （无）"
+        try:
+            persona = (await persona_manager.get(agent_id)).get("system1") or "（无）"
+        except Exception:
+            persona = "（无）"
+        # 最近经历过的对话（含"我"主动说过的话）：刚说过的事不会立刻再冒出同样的念头
+        recent = (await prefrontal_lobe_memory.get_context(agent_id) or "")[-800:] or "（无）"
         state_block = "\n".join(format_state_lines(context.overall_state, prefix="                    - "))
         prompt = f"""你是这个Agent的内心世界。
 
                     现在是 {now.strftime('%Y年%m月%d日 %H:%M')}。
+
+                    【我是谁】
+{persona}
 
                     【客观处境】
                     {situation_str}
@@ -565,7 +591,11 @@ class SubjectivityService:
                     【整体状态】
 {state_block}
 
-                    【我认识的人】{people_str}
+                    【最近经历的对话】
+{recent}
+
+                    【我认识的人】
+{people_str}
 
                     此刻内心会冒出什么念头？（内心独白，20字以内）
                     有没有想要做的事或想找的人？想找的人只能从【我认识的人】里选，写名字原文
@@ -715,7 +745,7 @@ class SubjectivityService:
             from app.repository.capability_repository import CAP_WEB_SEARCH, capability_repository
             can_web = await capability_repository.has(agent_id, CAP_WEB_SEARCH)
             if source == "thought":
-                result = await self._thought_funnel(content, ctx, can_web)
+                result = await self._thought_funnel(content, {**ctx, "agent_id": agent_id}, can_web)
             elif source == "dialogue":
                 result = await self._dialogue_funnel(content, ctx, can_web)
             else:
@@ -793,13 +823,32 @@ class SubjectivityService:
         pending_tasks 的读-改-写要串行：react 的对话待办、念头生成、任务完成可能同时修改同一个 agent，
         不加锁时后写的会覆盖先写的。锁 10 秒自动过期，防止进程崩溃后死锁
         """
+        return await SubjectivityService._wait_lock(lock, timeout, ttl=10)
+
+    @staticmethod
+    async def _wait_lock(key: str, timeout: float, ttl: int) -> bool:
+        """轮询获取NX锁，等不到返回False；ttl秒后自动过期，防止进程崩溃后死锁"""
         deadline = time.monotonic() + timeout
         while True:
-            if await redis_client.acquire_lock(lock, 10):
+            if await redis_client.acquire_lock(key, ttl):
                 return True
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.05)
+
+    @staticmethod
+    def situation_lock_key(agent_id: str) -> str:
+        return f"subject_context:{agent_id}:situation_lock"
+
+    @staticmethod
+    async def acquire_situation_lock(agent_id: str, timeout: float = 60.0) -> bool:
+        """
+        Memory Gate 的处境更新是"读当前处境 -> LLM判断 -> LLM生成新处境 -> 整体写回"，中间两次模型调用要几秒。
+        两句连着说的重要的话（"明天下午开会"接着"改到周五了"）会同时更新：后读的拿到的是旧处境，
+        写回时把前一句的变化覆盖掉。按 agent 串行，后一个读到的是前一个写完的处境。
+        ttl 比等待时间长：模型慢时锁不会先过期
+        """
+        return await SubjectivityService._wait_lock(SubjectivityService.situation_lock_key(agent_id), timeout, ttl=120)
 
     @staticmethod
     async def _task_vector(content: str) -> Optional[List[float]]:
@@ -911,10 +960,26 @@ class SubjectivityService:
     def _needs_web_search(answers: Dict) -> bool:
         return answers.get("needs_web_search", {}).get("choice", "no") == "yes"
 
+    # 念头和对话两个漏斗共用："这件事要不要对方参与"。不列举动作（联系、告诉、见面、赴约……）：
+    # 列举总有遗漏，仿真里"周六八点到古荡A口与嘉禾碰面"不在列举里，判成自己能完成，
+    # 被模拟执行编成"已碰面"。按定义判断：做成这件事，对方是否必须知道、回应或者在场
+    NEEDS_INTERACTION_QUESTION = {
+        "type": "choice",
+        "instructions": "这件事要做成，需不需要另一个人参与？",
+        "criteria": {
+            "yes": "需要：对方得知道、得回应，或者得在场，光靠我自己做不成",
+            "no": "不需要：我一个人就能做完，对方不知道也不影响这件事做成",
+        },
+    }
+
     async def _thought_funnel(self, content: str, ctx: Dict, can_web: bool = False) -> Optional[Dict]:
         """
-        念头 → 待办：一次 System One 请求同时判断"是否转待办"和"是否需要联网"（只在有联网能力时问）。
+        念头 → 待办：一次 System One 请求同时判断"是否转待办""是否要找人"和"是否需要联网"（只在有联网能力时问）。
         yes 概率 ≥ 0.8 直接创建；0.6–0.8 再交给 LLM 确认；更低不创建。
+
+        联系对象直接用念头生成时给出的 target_person（生成时已限定只能从关系表里选），再核对一次确实在关系表里。
+        原来靠正则"和(某某)"从念头里抠人名，几乎抠不到（41 条待办只有 2 条有值，其中一条抠成了"老周敲定"），
+        而且从不设置 interaction_type，"找之遥问清楚"这种念头只能走模拟执行，永远变不成真实的联系
 
         原来的第一层是关键词匹配（得、要、说、做、看……），单字关键词几乎匹配所有念头，
         命中就直接创建、不经过决策，是待办重复的主要来源，已去掉
@@ -929,27 +994,38 @@ class SubjectivityService:
                 }
             },
         }
+        target = (ctx.get("target_person") or "").strip()
+        known_target = False
+        if target:
+            from app.repository.relationship_repository import relationship_repository
+            known_target = bool(await relationship_repository.get(ctx.get("agent_id", ""), target))
+        if known_target:
+            questions["needs_interaction"] = self.NEEDS_INTERACTION_QUESTION
         if can_web:
             questions["needs_web_search"] = self.NEEDS_WEB_SEARCH_QUESTION
         decide_result = await doubao_client.decide(
-            state=f"念头内容：{content}\n强度：{ctx.get('intensity', 0.5):.2f}",
+            state=f"念头内容：{content}\n强度：{ctx.get('intensity', 0.5):.2f}"
+                  + (f"\n念头指向的人：{target}" if known_target else ""),
             questions=questions,
         )
         answers = decide_result.get("answers", {})
         p_yes = self._yes_prob(answers, "need_task")
         needs_web = self._needs_web_search(answers)
+        interact = known_target and answers.get("needs_interaction", {}).get("choice", "no") == "yes"
+        social = {"related_person": target if known_target else None}
+        if interact:
+            social["interaction_type"] = "dialogue"
 
         if p_yes >= 0.8:
-            logger.info(f"Thought L1(p_yes={p_yes:.2f}, web={needs_web}): {content[:20]}")
-            return {"content": content, "priority": round(p_yes, 2), "needs_web_search": needs_web,
-                    "related_person": self._extract_person(content)}
+            logger.info(f"Thought L1(p_yes={p_yes:.2f}, web={needs_web}, interact={interact}): {content[:20]}")
+            return {"content": content, "priority": round(p_yes, 2), "needs_web_search": needs_web, **social}
         if p_yes >= 0.6:
-            logger.info(f"Thought L2(LLM, p_yes={p_yes:.2f}, web={needs_web}): {content[:20]}")
+            logger.info(f"Thought L2(LLM, p_yes={p_yes:.2f}, web={needs_web}, interact={interact}): {content[:20]}")
             llm = await self._llm_judge_thought(content, ctx)
             if llm.get("should_add"):
                 return {"content": llm.get("task_content") or content, "priority": llm.get("priority", 0.6),
-                        "related_person": llm.get("related_person"), "needs_web_search": needs_web}
-        logger.debug(f"Thought reject: {content[:20]}")
+                        "needs_web_search": needs_web, **social}
+        logger.info(f"Thought reject(p_yes={p_yes:.2f}): {content[:20]}")
         return None
 
     async def _dialogue_funnel(self, content: str, ctx: Dict, can_web: bool = False) -> Optional[Dict]:
@@ -972,14 +1048,7 @@ class SubjectivityService:
                     "no": "闲聊、询问情况、让对方继续说话、Agent拒绝、已完成的事、无明确承诺、纯粹的说明请求"
                 }
             },
-            "needs_interaction": {
-                "type": "choice",
-                "instructions": "任务是否需要主动联系/找某人沟通？",
-                "criteria": {
-                    "yes": "需要找人说话、联系某人、通知某人、跟某人沟通、汇报给某人、向某人反馈、告诉某人、回复某人",
-                    "no": "自己能完成、不涉及联系他人、已经完成的对话"
-                }
-            },
+            "needs_interaction": self.NEEDS_INTERACTION_QUESTION,
         }
         if can_web:
             questions["needs_web_search"] = self.NEEDS_WEB_SEARCH_QUESTION
@@ -1077,13 +1146,6 @@ class SubjectivityService:
                     pass
         return {"content": lines[0], "deadline": deadline}
 
-    def _extract_person(self, content: str) -> Optional[str]:
-        import re
-        if "和" in content:
-            m = re.search(r'和([^\s，。、]+)', content)
-            if m: return m.group(1)
-        return None
-
     async def _llm_judge_thought(self, content: str, ctx: Dict) -> Dict:
         prompt = f'念头：{content}\n强度：{ctx.get("intensity",0.5):.2f}\n\n标准：明确行动意图，指向具体人或事。\n反例：纯情绪、抽象担忧。\n\n输出JSON：{{"should_add":true/false,"task_content":"任务(50字内)","priority":0.6,"related_person":"人名或null"}}\n\n只输出JSON。'
         try:
@@ -1111,6 +1173,39 @@ class SubjectivityService:
 
     async def cancel_task(self, agent_id: str, task_id: str) -> bool:
         return await self._finish_task(agent_id, task_id, "cancelled")
+
+    async def defer_task(self, agent_id: str, task_id: str) -> int:
+        """
+        推迟任务：任务留在待办里，记一次推迟并设置冷却时间（retry_after 之前 worker 不再判断）。
+        返回累计推迟次数（失败返回 -1）。
+
+        以前推迟只是"这次不执行"，任务每小时被重新判断一次：仿真里一条"找之遥询问近况"被推迟 75 次、
+        挂了 3 天多，期间还挡掉 7 条同一件事的新念头。上限和冷却由调用方按次数处理（见 TODO_DEFER_MAX）
+        """
+        lock = self._tasks_lock_key(agent_id)
+        if not await self._acquire_tasks_lock(lock):
+            logger.warning(f"defer task {task_id} failed for {agent_id}: tasks lock busy")
+            return -1
+        try:
+            ctx = await self.get_context(agent_id)
+            if not ctx:
+                return -1
+            task = next((t for t in ctx.pending_tasks if t.get("task_id") == task_id), None)
+            if task is None:
+                return -1
+            defer_count = int(task.get("defer_count", 0)) + 1
+            task["defer_count"] = defer_count
+            task["last_deferred_at"] = datetime.now().isoformat()
+            task["retry_after"] = (datetime.now() + timedelta(hours=settings.TODO_DEFER_COOLDOWN_HOURS)).isoformat()
+            await self.save_context(ctx)
+        except Exception as e:
+            logger.error(f"defer task error: {e}", exc_info=True)
+            return -1
+        finally:
+            await redis_client.release_lock(lock)
+        logger.info(f"Task deferred ({defer_count}x, retry after {settings.TODO_DEFER_COOLDOWN_HOURS}h): "
+                    f"{task.get('content', '')[:30]}")
+        return defer_count
 
     async def _finish_task(self, agent_id: str, task_id: str, status: str) -> bool:
         """

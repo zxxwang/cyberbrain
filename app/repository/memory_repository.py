@@ -11,7 +11,7 @@ Memory Repository: 记忆的持久化层（封装mem0双collection + Qdrant原�
 import asyncio
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.client.embedding_client import embedding_client
@@ -83,6 +83,57 @@ def _share_query_embedding(client) -> None:
 def _ensure_parent_dir(path: str) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     return path
+
+
+def _cosine(v1, v2) -> float:
+    if v1 is None or v2 is None or len(v1) == 0 or len(v2) == 0:
+        return 0.0
+    import numpy as np
+    a, b = np.asarray(v1, dtype=float), np.asarray(v2, dtype=float)
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+
+
+def _time_key(value: Any) -> float:
+    """
+    ISO 时间串 -> 时间戳，用于比新旧。库里同时有带时区的（mem0 写入，"+00:00"）和不带时区的
+    （重激活写的 utcnow().isoformat()），都是 UTC，不带时区的按 UTC 解析；缺失或解析不了的当作最旧
+    """
+    if not value:
+        return float("-inf")
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return float("-inf")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _conflict_group_sort(memories: List[Dict[str, Any]], time_field: str,
+                         margin: float, threshold: float) -> List[Dict[str, Any]]:
+    """
+    冲突排序：按 rerank_score 降序；与组首分数差 ≤ margin、且与组内任一条余弦 ≥ threshold 的记忆归为一组
+    （同一件事的新旧版本，如"住在北京"和"搬到了上海"），组内按 time_field 新的在前，整组占组首的位置。
+
+    组员不一定在排序后的列表里相邻（中间可能夹着分数接近但不相干的记忆），所以每轮从剩余列表里取出整组，
+    其余记忆保持原顺序，不会重复也不会丢。没有向量的记忆不与任何记忆冲突，只按分数排。
+    """
+    remaining = sorted(memories, key=lambda m: m.get("rerank_score", 0.0), reverse=True)
+    final: List[Dict[str, Any]] = []
+    while remaining:
+        head = remaining[0]
+        head_score = head.get("rerank_score", 0.0)
+        group, rest = [head], []
+        for other in remaining[1:]:
+            if (abs(head_score - other.get("rerank_score", 0.0)) <= margin
+                    and any(_cosine(g.get("_vector"), other.get("_vector")) >= threshold for g in group)):
+                group.append(other)
+            else:
+                rest.append(other)
+        group.sort(key=lambda m: _time_key(m.get(time_field)), reverse=True)
+        final.extend(group)
+        remaining = rest
+    return final
 
 
 class MemoryRepository:
@@ -379,67 +430,15 @@ class MemoryRepository:
         agent_id: str,
     ) -> List[Dict[str, Any]]:
         """
-        Episodic记忆冲突排序：相似度接近的记忆按创建时间倒排（新的在前）
+        Episodic 冲突排序：同一件事的新旧版本，按 created_at 新的在前（规则见 _conflict_group_sort）。
+        用 created_at 而不是 updated_at：情景记忆被重放、重激活时会刷新 updated_at（"最近被想起过"），
+        它不代表事情更新；而 Brief 不会被重激活，updated_at 就是内容最后一次改写的时间。
 
-        场景：
-        - "我住在北京" (created_at: 2024-01-01)
-        - "我搬到了上海" (created_at: 2024-06-01)
-        召回时，上海应该排在北京前面（更新的地址信息）
-
-        逻辑：
-        1. 如果两条记忆的 rerank_score 差距小于 margin（分数接近）
-        2. 且向量相似度 >= threshold（内容冲突）
-        3. 则按 created_at 降序排列（新事件优先）
+        注意：mem0 search 的结果不带向量，召回候选里没有 _vector 时不会判出冲突，只按分数排。
+        情景记忆的新旧取代目前主要靠整理时写入的 superseded_by（被取代的记忆召回时直接跳过）。
         """
-        if not memories:
-            return []
-
-        import numpy as np
-
-        # 使用与brief相同的配置
-        margin = settings.BRIEF_RECENCY_TIEBREAK_MARGIN  # 0.05
-        threshold = settings.BRIEF_CONFLICT_SIMILARITY    # 0.85
-
-        def _cosine(v1, v2):
-            if v1 is None or v2 is None:
-                return 0.0
-            a = np.array(v1)
-            b = np.array(v2)
-            return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
-
-        # 按 rerank_score 降序排列
-        adjusted = sorted(memories, key=lambda m: m.get("rerank_score", 0.0), reverse=True)
-
-        # 重新排序：分数接近且冲突的，按 created_at 降序
-        final = []
-        i = 0
-        while i < len(adjusted):
-            mem = adjusted[i]
-            score = mem.get("rerank_score", 0.0)
-
-            # 找到所有与 mem 分数接近的记忆
-            group = [mem]
-            j = i + 1
-            while j < len(adjusted):
-                other = adjusted[j]
-                other_score = other.get("rerank_score", 0.0)
-                if abs(score - other_score) <= margin:
-                    # 检查是否与 group 中任意一个冲突
-                    for g in group:
-                        sim = _cosine(g.get("_vector"), other.get("_vector"))
-                        if sim >= threshold:
-                            group.append(other)
-                            break
-                    j += 1
-                else:
-                    break
-
-            # group 内按 created_at 降序排列（新事件优先）
-            group.sort(key=lambda m: m.get("created_at", ""), reverse=True)
-            final.extend(group)
-            i += len(group)
-
-        return final
+        return _conflict_group_sort(memories, "created_at",
+                                    settings.BRIEF_RECENCY_TIEBREAK_MARGIN, settings.BRIEF_CONFLICT_SIMILARITY)
 
     async def search_brief(
         self,
@@ -575,87 +574,9 @@ class MemoryRepository:
             return []
 
     def _apply_recency_tiebreak(self, memories: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        冲突排序：分数差≤margin 且 记忆间余弦≥threshold 时，按updated_at把新的排前面
-        （解决"住上海"和"搬到杭州"这类同义冲突）
-        """
-        import numpy as np
-
-        margin = settings.BRIEF_RECENCY_TIEBREAK_MARGIN
-        threshold = settings.BRIEF_CONFLICT_SIMILARITY
-
-        def _cosine(v1, v2):
-            if not v1 or not v2:
-                return 0.0
-            a = np.array(v1)
-            b = np.array(v2)
-            return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
-
-        # 按rerank_score降序排列
-        sorted_memories = sorted(memories, key=lambda m: m.get("rerank_score", 0.0), reverse=True)
-
-        adjusted = []
-        for i, mem in enumerate(sorted_memories):
-            score = mem.get("rerank_score", 0.0)
-            updated = mem.get("updated_at", "")
-
-            # 检查是否有分数接近且语义重合的记忆
-            should_reorder = False
-            for j in range(i + 1, len(sorted_memories)):
-                other = sorted_memories[j]
-                other_score = other.get("rerank_score", 0.0)
-                if abs(score - other_score) > margin:
-                    break  # 分数差太大，后面的更远
-
-                # 计算语义相似度
-                sim = _cosine(mem.get("_vector"), other.get("_vector"))
-                if sim >= threshold:
-                    # 是冲突，比较updated_at
-                    other_updated = other.get("updated_at", "")
-                    if updated > other_updated:
-                        # mem更新，应该排在other前面（已经满足）
-                        pass
-                    else:
-                        # other更新，mem应该排在后面
-                        should_reorder = True
-                    break
-
-            if not should_reorder:
-                adjusted.append(mem)
-            else:
-                # 暂时跳过，后面会被other推到前面
-                adjusted.append(mem)
-
-        # 重新排序：分数接近且冲突的，按updated_at降序
-        final = []
-        i = 0
-        while i < len(adjusted):
-            mem = adjusted[i]
-            score = mem.get("rerank_score", 0.0)
-
-            # 找到所有与mem分数接近的记忆
-            group = [mem]
-            j = i + 1
-            while j < len(adjusted):
-                other = adjusted[j]
-                other_score = other.get("rerank_score", 0.0)
-                if abs(score - other_score) <= margin:
-                    # 检查是否与group中任意一个冲突
-                    for g in group:
-                        sim = _cosine(g.get("_vector"), other.get("_vector"))
-                        if sim >= threshold:
-                            group.append(other)
-                            break
-                    j += 1
-                else:
-                    break
-
-            # 对group按updated_at降序排序
-            group.sort(key=lambda m: m.get("updated_at", ""), reverse=True)
-            final.extend(group)
-            i += len(group)
-
-        return final
+        """Brief 冲突排序：同一事物的新旧版本（"住上海"和"搬到杭州"），按 updated_at 新的在前（规则见 _conflict_group_sort）"""
+        return _conflict_group_sort(memories, "updated_at",
+                                    settings.BRIEF_RECENCY_TIEBREAK_MARGIN, settings.BRIEF_CONFLICT_SIMILARITY)
 
     async def get_all(self, agent_id: str, memory_type: str = "episodic") -> List[Dict[str, Any]]:
         """获取某agent的所有记忆（用于衰减worker）"""

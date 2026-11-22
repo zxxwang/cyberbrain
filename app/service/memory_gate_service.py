@@ -16,13 +16,20 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from app.client.doubao_client import doubao_client
+from app.client.redis_client import redis_client
+from app.config.settings import settings
 from app.repository.memory_repository import memory_repository
 from app.service.prefrontal_lobe_memory import prefrontal_lobe_memory
-from app.repository.relationship_repository import PROFILE_SLOTS, relationship_repository
+from app.repository.relationship_repository import PROFILE_SLOTS, normalize_fact, relationship_repository
 from app.service.subjectivity_service import subjectivity_service
 from app.service.agent_life_event_service import agent_life_event_service
 
 logger = logging.getLogger(__name__)
+
+
+def _event_key(event: Dict) -> tuple:
+    """处境里的时间敏感事件的身份：同一件事改了时间算新的事件，原样重复的不算"""
+    return (str(event.get("description") or "").strip(), str(event.get("deadline") or "").strip())
 
 
 class MemoryGateService:
@@ -35,14 +42,15 @@ class MemoryGateService:
     PROFILE_SLOT_RULES = {
         "姓名": "说话人的真实姓名（\"我叫王五\"）。称呼（老王、姐）不算",
         "称呼": "别人怎么叫自己（\"大家都叫我老王\"）",
-        "年龄": "**说话人本人**的年龄或出生年份。家人的年龄归家庭成员",
-        "生日": "**说话人本人**的生日或出生月日",
+        "年龄": "**说话人本人**现在的年龄或出生年份，value 只写岁数（\"35岁\"）或年份（\"1990年生\"）。家人的年龄归家庭成员",
+        "生日": "**说话人本人**的生日，value 只写几月几日（\"3月12日\"）",
         "住址": "说话人住在哪里（\"我住在北京\"\"我搬到上海了\"\"我家在杭州\"）。工作地点、孩子学校都不算",
         "籍贯": "老家、家乡、土生土长的地方",
         "职业": "说话人做什么工作（\"我是老师\"\"我做后端\"）",
         "单位": "在哪个公司/机构（\"我在字节跳动\"\"我在市医院上班\"）",
         "职位": "职务级别（\"我是团队负责人\"\"我是主治医师\"）。与职称无关的工作内容不算",
-        "家庭成员": "家人及其年龄、上学、职业等信息（\"我女儿五岁\"\"我妈有高血压\"）。一人一条，把信息写在同一 value 里",
+        "婚恋状况": "单身、恋爱中、已婚、离异等（\"我有男朋友\"→恋爱中，\"我结婚十年了\"→已婚，\"刚分手\"→单身）",
+        "家庭成员": "家人及其年龄、上学、职业等信息（\"我女儿五岁\"\"我妈有高血压\"）。一人一条，把信息写在同一 value 里。恋爱对象不算家人，归婚恋状况",
         "健康状况": "**说话人本人**的疾病、慢性病、身体状况",
         "过敏与禁忌": "说话人本人的过敏原、忌口、不能碰的东西（\"我对花生过敏\"\"我不吃辣\"）。一项一条",
         "长期偏好": "说话人本人长期稳定的喜好（\"我只喝美式\"\"我喜欢下雨天\"）。一次性的选择不算",
@@ -57,7 +65,7 @@ class MemoryGateService:
 ## 规则
 
 1. 只抽说话人本人的事。他转述别人的事（"我老板他家在……"）、问句（"我住哪你知道吗"）、
-   情绪和临时状态（"我今天很累""我快忙死了"）都不抽。
+   情绪和临时状态（"我今天很累""我快忙死了"）、一段时间里在做的事（"这阵子在备考""最近戒了咖啡"）都不抽。
 2. 归属要分清楚：
    - "我女儿五岁" → 家庭成员 = 女儿五岁。**不是**说话人 5 岁
    - "我在浦东上班" → 工作地点是浦东，**不是**住址；住址只抽"住 / 搬到 / 家在"这类
@@ -67,7 +75,11 @@ class MemoryGateService:
    - "我对花生过敏，也不能吃辣" → 过敏与禁忌 = 花生、辣（两条）
 4. 时间词（"以前住杭州""现在搬到了上海"）：只抽**当前**有效的事实；"以前""原来"那种旧状态不抽
    （旧状态靠库里已有的记录和覆盖机制保留）。
-5. 一句话里没有可抽取的就返回空数组。宁可少抽，不要猜。
+5. 在讲或问过去某件事时顺带提到的信息，说的是当时的情况，不抽（"我三十岁那年辞职""我生日那天你送我的书"）。
+   要抽的是他在交代自己现在是什么样的人、过着什么样的生活。
+6. 习惯、偏好、禁忌要长期稳定：带"最近""这阵子""这段时间"的都不是。
+7. value 必须是这个槽位本身的值，放不进任何槽位的信息就不抽，不要硬塞进相近的槽位。
+8. 一句话里没有可抽取的就返回空数组。宁可少抽，不要猜。
 
 ## 槽位判定
 
@@ -108,8 +120,9 @@ class MemoryGateService:
         out: Dict[str, list] = {}
         for f in facts:
             slot = (f.get("slot") or "").strip()
-            value = (f.get("value") or "").strip()
-            if slot in PROFILE_SLOTS and value:
+            # 按槽位校验并统一写法：不是这个槽位的值（"72岁生日那天"当生日）直接丢
+            value = normalize_fact(slot, f.get("value") or "") if slot in PROFILE_SLOTS else None
+            if value:
                 out.setdefault(slot, []).append({"value": value, "text": (f.get("text") or value).strip()})
         return out
 
@@ -387,6 +400,12 @@ class MemoryGateService:
             importance: 重要性评分 (0-4)
             memory_type: 记忆类型（EPISODIC/SEMANTIC）
         """
+        # 门槛放在这里而不只放在调用处：调用方漏了判断，低价值的话也不会推动处境和压力
+        if importance < settings.MEMORY_SITUATION_MIN_IMPORTANCE:
+            return
+        if not await subjectivity_service.acquire_situation_lock(agent_id):
+            logger.warning(f"Skip situation update for {agent_id}: previous update still running")
+            return
         try:
             # 获取当前 situation
             current_situation = await subjectivity_service.get_situation(agent_id)
@@ -466,16 +485,20 @@ class MemoryGateService:
 
             # 根据更新后的 situation 调整 overall_state
             # 简单策略：有 deadline 临近的事件 → stress ↑
+            # 只算这次新增的、改了时间的：同一件事在处境里一直留着，每更新一次处境就再加一遍，
+            # 聊几件别的事就会把压力推到和这件事不相称的高度
+            known_events = {_event_key(e) for e in current_situation.get("time_sensitive_events") or []}
             stress_delta = 0.0
-            if updated_situation.get("time_sensitive_events"):
-                today = datetime.now().date()
-                for event in updated_situation["time_sensitive_events"]:
-                    deadline_str = event.get("deadline")
-                    if deadline_str:
-                        deadline = datetime.strptime(deadline_str, "%Y-%m-%d").date()
-                        days_left = (deadline - today).days
-                        if 0 < days_left <= 3:
-                            stress_delta += 0.1  # 3天内的事件，stress +0.1
+            today = datetime.now().date()
+            for event in updated_situation.get("time_sensitive_events") or []:
+                if _event_key(event) in known_events:
+                    continue
+                try:
+                    deadline = datetime.strptime(str(event.get("deadline") or ""), "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+                if 0 < (deadline - today).days <= 3:
+                    stress_delta += 0.1  # 3天内的事件，stress +0.1
 
             if stress_delta:
                 change = await subjectivity_service.adjust_overall_state(
@@ -492,6 +515,8 @@ class MemoryGateService:
 
         except Exception as e:
             logger.error(f"Failed to update situation and state for {agent_id}: {e}", exc_info=True)
+        finally:
+            await redis_client.release_lock(subjectivity_service.situation_lock_key(agent_id))
 
 
 # 单例

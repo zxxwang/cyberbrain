@@ -129,7 +129,8 @@ class System1Tev1:
         try:
             # 构建上下文：说话人放最前、并在信号前再点一次（小模型对靠前和紧邻信号的内容权重更高）
             speaker_line = speaker_info or "未知说话人（陌生人）"
-            context = f"【对方是谁】\n{speaker_line}\n\n"
+            from app.service.subjectivity_service import now_line
+            context = f"【此刻】{now_line()}\n\n【对方是谁】\n{speaker_line}\n\n"
 
             # 主体性上下文（overall_state + situation）
             if situation_context:

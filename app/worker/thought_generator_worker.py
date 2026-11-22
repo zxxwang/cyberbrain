@@ -76,23 +76,20 @@ class ThoughtGeneratorWorker:
         if thought:
             logger.info(f"Generated thought for {agent_id}: {thought.get('thought', '')[:30]}...")
 
-            # 🆕 判断是否需要转为待办
+            # 判断是否需要转为待办；念头指向的人作为联系对象（生成时已限定只能从关系表里选）。
+            # 念头不当场说出口：想找某人是一个行动项，经过待办的去重，到点再按人格判断此刻去不去找。
+            # 以前念头生成后立刻再判断一次要不要说，与转待办并列、不看去重结果：仿真里同一件事已有待办，
+            # 说出口的 31 条里仍有 14 条是重复的，一天里把"周六八点古荡A口别迟到"说了五遍
             await subjectivity_service.add_todo(
                 agent_id=agent_id,
                 content=thought.get("thought", ""),
                 source="thought",
                 context={
                     "intensity": thought.get("urgency", 0.5),
-                    "trigger": "spontaneous"
+                    "trigger": "spontaneous",
+                    "target_person": thought.get("target_person"),
                 }
             )
-
-            # 想说给某人听的念头（如对主人的关心）：由人格判断此刻要不要主动说出来
-            try:
-                from app.service.outreach_service import outreach_service
-                await outreach_service.maybe_express_thought(agent_id, thought)
-            except Exception as e:
-                logger.error(f"Express thought failed for {agent_id}: {e}", exc_info=True)
 
     async def generate_on_trigger(
         self,
@@ -121,7 +118,8 @@ class ThoughtGeneratorWorker:
                     source="thought",
                     context={
                         "intensity": thought.get("urgency", 0.5),
-                        "trigger": trigger
+                        "trigger": trigger,
+                        "target_person": thought.get("target_person"),
                     }
                 )
         except Exception as e:

@@ -89,6 +89,9 @@ class Settings(BaseSettings):
     PFC_LOCK_TTL: int = 300  # 压缩/总结锁的过期时间（秒），防止进程崩溃后死锁
     PFC_DAILY_HOUR: int = 4  # 每日总结执行时刻（服务器本地时间，0-23）
 
+    # Memory Gate（对话后的大脑记忆评估，后台执行）
+    MEMORY_SITUATION_MIN_IMPORTANCE: int = 3  # 重要度≥此值的对话才检查是否要更新处境（0-4；0表示全部检查）
+
     # 赛博大脑 react
     BRAIN_BRIEF_TOP_K: int = 10  # System1参考的信条/事实条数
     BRAIN_EPISODIC_TOP_K: int = 5  # System2参考的情景记忆条数
@@ -114,6 +117,8 @@ class Settings(BaseSettings):
     # 待办
     TODO_DEDUP_SIMILARITY: float = 0.6  # 去重粗筛：余弦≥此值的已有任务作为候选，再由 System One 判断是否同一件事
     TODO_DEDUP_WINDOW_HOURS: int = 24  # 完成/取消的任务在这段时间内仍参与去重
+    TODO_DEFER_MAX: int = 6  # 一条待办最多推迟几次：联系类再推迟就当作"想过、最后没去"；答应过的则不再挑时间
+    TODO_DEFER_COOLDOWN_HOURS: float = 4  # 推迟后的冷却时间，期间 worker 不再判断（也少调用模型）
 
     # 整体状态动力学：情绪随时间回到基线、精力随时间恢复（读取时按流逝时间结算，不需要定时任务）
     STATE_REGRESSION_TAU_HOURS: float = 6.0  # 心情/压力回归基线的时间常数：6 小时回去约 63%，一天基本回到基线

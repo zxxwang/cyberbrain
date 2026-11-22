@@ -30,6 +30,9 @@ class RuntimeConfigSpec:
 
 # 顺序与 settings.py 一致
 RUNTIME_CONFIGS: Dict[str, RuntimeConfigSpec] = {
+    # Memory Gate
+    "MEMORY_SITUATION_MIN_IMPORTANCE": RuntimeConfigSpec(
+        "重要度≥此值的对话才检查是否更新处境（0-4；0表示每句话都检查）", 0, 4),
     # Brief 检索
     "BRIEF_DENSE_SCORE_THRESHOLD": RuntimeConfigSpec("Brief稠密检索的相似度阈值，低于此值的召回结果丢弃", 0, 1),
     "BRIEF_RERANK_ENABLED": RuntimeConfigSpec("Brief检索是否启用qwen3-rerank交叉编码器做相关性过滤"),
@@ -83,6 +86,8 @@ RUNTIME_CONFIGS: Dict[str, RuntimeConfigSpec] = {
     # 待办
     "TODO_DEDUP_SIMILARITY": RuntimeConfigSpec("待办去重粗筛：与新待办余弦相似度≥此值的已有任务作为候选，再由System One判断是否同一件事", 0, 1),
     "TODO_DEDUP_WINDOW_HOURS": RuntimeConfigSpec("待办去重：完成或取消的任务在这段时间（小时）内仍参与去重", 0, 720),
+    "TODO_DEFER_MAX": RuntimeConfigSpec("一条待办最多推迟几次：联系类再推迟就当作想过、最后没去；对话答应过的则不再挑时间", 1, 100),
+    "TODO_DEFER_COOLDOWN_HOURS": RuntimeConfigSpec("待办推迟后的冷却时间（小时），期间不再判断，避免每小时调用一次模型", 0.5, 48),
 }
 
 assert set(RUNTIME_CONFIGS) <= set(Settings.model_fields), \

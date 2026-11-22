@@ -21,6 +21,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from app.client.doubao_client import doubao_client
@@ -62,17 +63,35 @@ return 0
 """
 
 
+_WEEKDAYS = "一二三四五六日"
+
+
+def _stamp(ts: Optional[float], with_weekday: bool = True) -> str:
+    """时间戳 -> '11-20 周五 09:12'。不带年份：上下文里只有最近几天"""
+    if not ts:
+        return "?"
+    d = datetime.fromtimestamp(ts)
+    return d.strftime("%m-%d %H:%M") if not with_weekday else f"{d.strftime('%m-%d')} 周{_WEEKDAYS[d.weekday()]} {d.strftime('%H:%M')}"
+
+
 def format_records(records: List[Dict[str, Any]]) -> str:
-    """把记录渲染成 '[说话人] 内容' 的行（按顺序即时间先后），供System2上下文和LLM压缩/总结使用"""
+    """
+    把记录渲染成 '[时间][说话人] 内容' 的行（按顺序即时间先后），供System2上下文和LLM压缩/总结使用。
+
+    时间不能省：工作记忆里全是"周六九点""明早""明天"这类相对说法，隔了一夜之后再看到，
+    不知道是昨天说的，就会把它当成刚说的，把约定一天天往后推（仿真里"周六九点"被推到了下一个周六）
+    """
     lines = []
     for r in records:
         if r.get("type") == "daily":
-            lines.append(f"[昨日日程] {r.get('summary', '')}")
+            lines.append(f"[昨日日程 {r.get('date') or ''}] {r.get('summary', '')}".replace(" ]", "]"))
         elif r.get("type") == "compress":
-            lines.append(f"[摘要] {r.get('summary', '')}")
+            span = (f"{_stamp(r['ts_from'], False)}–{_stamp(r['ts_to'], False)}"
+                    if r.get("ts_from") and r.get("ts_to") else "")
+            lines.append(f"[摘要{(' ' + span) if span else ''}] {r.get('summary', '')}")
         else:
             content = _mark_lies(r.get("content", ""), r.get("lies") or [])
-            lines.append(f"[{r.get('speaker') or r.get('role', 'user')}] {content}")
+            lines.append(f"[{_stamp(r.get('ts'))}][{r.get('speaker') or r.get('role', 'user')}] {content}")
     return "\n".join(lines)
 
 
@@ -99,6 +118,7 @@ class PrefrontalLobeMemory:
         speaker: Optional[str] = None,
         lies: Optional[List[str]] = None,
         record_id: Optional[str] = None,
+        told: Optional[Dict[str, Any]] = None,
     ) -> int:
         """
         追加一条短时记忆（热路径：一次RPUSH）
@@ -106,6 +126,7 @@ class PrefrontalLobeMemory:
         Args:
             lies: content中"我"有意撒谎的句子，渲染上下文时会重新标出，供圆谎和每日巩固识别
             record_id: 记录 id，不传时自动生成；调用方需要稍后给这条记录打标签时传入
+            told: 这句话里讲了哪几段经历 {"to": 讲给谁, "ids": [经历 id]}，下一轮 System2 据此标出"刚才已经讲过"
 
         Returns:
             追加后stm的长度
@@ -120,6 +141,8 @@ class PrefrontalLobeMemory:
         }
         if lies:
             record["lies"] = lies
+        if told:
+            record["told"] = told
         length = await redis_client.rpush(stm_key(agent_id), json.dumps(record, ensure_ascii=False))
 
         if length > settings.PFC_STM_MAX_LEN:
@@ -181,11 +204,14 @@ class PrefrontalLobeMemory:
                 speakers_set = {r.get("speaker") for r in records if r.get("speaker")}
                 speakers = list(speakers_set)
 
+                stamps = [r["ts"] for r in records if r.get("ts")]
                 block = {
                     "type": "compress",
                     "count": len(records),
                     "summary": summary,
                     "speakers": speakers,  # 记录这批对话涉及的人
+                    "ts_from": min(stamps) if stamps else None,  # 这批对话的时间范围
+                    "ts_to": max(stamps) if stamps else None,
                 }
                 await redis_client.trim_and_push(
                     stm_key(agent_id), len(records),
@@ -224,6 +250,8 @@ class PrefrontalLobeMemory:
                 "count": first.get("count", 0) + second.get("count", 0),
                 "summary": summary,
                 "speakers": merged_speakers,  # 保留说话人列表
+                "ts_from": first.get("ts_from"),
+                "ts_to": second.get("ts_to") or first.get("ts_to"),
             }
             # 事务内删掉头部两块并把合并块放回头部，读取方不会看到中间状态
             await redis_client.replace_head(key, 2, json.dumps(merged, ensure_ascii=False))

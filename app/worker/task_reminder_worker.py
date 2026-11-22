@@ -83,6 +83,15 @@ class TaskReminderWorker:
         """
         now = datetime.now()
 
+        # 推迟过的任务：冷却时间没到就不再判断，避免每小时调一次模型（推迟本身见 subjectivity_service.defer_task）
+        retry_after = task.get("retry_after")
+        if retry_after:
+            try:
+                if datetime.fromisoformat(retry_after) > now:
+                    return False
+            except (ValueError, TypeError):
+                logger.warning(f"Invalid retry_after for task {task.get('task_id')}: {retry_after}")
+
         try:
             created = datetime.fromisoformat(task["created_at"])
         except (ValueError, TypeError, KeyError):

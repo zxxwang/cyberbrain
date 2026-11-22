@@ -83,24 +83,12 @@ class TaskExecutor:
             # 1. LLM 模拟执行
             result = await self._simulate_execution(task)
 
-            # 2. 写入 Episodic Memory
-            await memory_repository.add(
-                agent_id=agent_id,
-                messages=[{"role": "self", "content": f"[自主完成] {result}"}],
-                memory_type="episodic",
-                metadata={
-                    "task_id": task["task_id"],
-                    "type": "task_completion",
-                    "task_content": task["content"],
-                    "speaker": "self",
-                    "timestamp": datetime.now().isoformat()
-                }
-            )
-
-            # 不再把模拟结果写入 Knowledge：模拟执行是 LLM 编的一句话，不是真实获取的知识，
-            # 写进去会污染知识库。需要获取知识的任务由 needs_web_search 走真实的联网搜索
-            # 同理也不写处境：以前会把"已与某某完成深谈"这类编出来的完成结果追加进持续状态，
-            # 处境里堆满已经结束、甚至没发生过的事。处境只由对话（Memory Gate）和接口维护
+            # 模拟结果只记生命事件（下方），不写 Episodic、Knowledge、处境：它是 LLM 编的一句"做完了"，不是发生过的事。
+            # 以前写进 Episodic 当成"[自主完成]"的经历，双 Agent 仿真 4 天里两人各攒了 10 条与对方的互动，
+            # 一条都没发生过，还互相矛盾（"找陈默借到了手术费"/"向亲友借齐了"/手术前一天"母亲顺利完成手术"），
+            # 之后真对话时会被召回、当成往事讲出来。
+            # 同理不写 Knowledge（会污染知识库，获取知识走 needs_web_search 的真实联网搜索），
+            # 也不写处境（以前会把"已与某某完成深谈"追加进持续状态，处境里堆满没发生过的事）
 
             logger.info(f"Task executed for {agent_id}: {task['content']} → {result}")
 
@@ -328,8 +316,42 @@ class TaskExecutor:
                     "result": f"无法主动联系「{related_person}」：不在关系表里"}
 
         from app.service.outreach_service import outreach_service
-        plan = (f"我主动联系对方，为了这件事：{task['content']}。\n"
-                f"直接说明来意，一两句话。这是我主动开口，对方刚才没有说话。")
+        if task.get("source") == "thought":
+            # 念头转来的联系：没答应过谁，去不去、什么时候去由性格决定。到点了按人格判断此刻会不会去找对方：
+            # 现在去 → 执行；晚点 → 留在待办里，下次检查再判断；不会去 → 取消（想过、最后没找）。
+            # 问的是"会不会去找这个人"，不是"会不会把心事说出来"：找了可以先找个由头
+            probs = await outreach_service.willingness_to_reach_out(agent_id, related_person, task["content"])
+            logger.info(f"Thought task willingness: agent={agent_id} to={related_person} probs={probs} "
+                        f"task={task['content'][:30]}")
+            if probs is None:
+                return {"success": False, "result": "判断失败，下次再试"}
+            choice = max(probs, key=probs.get)
+            if choice == "never":
+                return {"success": False, "cancel": True, "result": f"想过联系{related_person}，最后没有开口"}
+            if choice == "later":
+                # 推迟有尽头：记一次推迟并冷却一段时间，满 TODO_DEFER_MAX 次就当作"想过、一直没去找"结束，
+                # 否则一条待办能被推迟几十次、挂好几天，期间还挡掉同一件事的新念头
+                n = await subjectivity_service.defer_task(agent_id, task["task_id"])
+                if n >= settings.TODO_DEFER_MAX:
+                    return {"success": False, "cancel": True,
+                            "result": f"想过联系{related_person}，一直没去找"}
+                return {"success": False, "deferred": True, "result": f"想联系{related_person}，但不是现在"}
+            plan = (f"我想主动联系对方，起因是我心里一直在想：{task['content']}\n"
+                    f"怎么开口、说到什么程度，按我的性格和我们的关系来：可以先找个由头，不必把心里话原样说出来。"
+                    f"一两句话。这是我主动开口，对方刚才没有说话。")
+        else:
+            # 对话里答应过的事一定要做，但什么时候做要合适：凌晨发一条"周六九点别迟到"并不合适。
+            # 所以同样拿当前时间判断，只在"现在"和"晚点"里选，没有"不会"
+            probs = await outreach_service.willingness_to_reach_out(agent_id, related_person, task["content"])
+            logger.info(f"Dialogue task timing: agent={agent_id} to={related_person} probs={probs} "
+                        f"task={task['content'][:30]}")
+            # 答应过的事一定要做，但可以挑时间；推迟满 TODO_DEFER_MAX 次后不再挑，下一次检查直接做
+            if (probs and max(probs, key=probs.get) != "now"
+                    and int(task.get("defer_count", 0)) < settings.TODO_DEFER_MAX):
+                await subjectivity_service.defer_task(agent_id, task["task_id"])
+                return {"success": False, "deferred": True, "result": f"该联系{related_person}了，但不是现在"}
+            plan = (f"我主动联系对方，为了这件事：{task['content']}。\n"
+                    f"直接说明来意，一两句话。这是我主动开口，对方刚才没有说话。")
         message = await outreach_service.deliver(agent_id, related_person, plan, source="task", ref=task["task_id"])
         if not message:
             return {"success": False, "result": "没有说出口"}

@@ -135,6 +135,7 @@ class PrefrontalLobeMemoryWorker:
             # compress 替换为当日摘要一块；stm 删除参与整理的前 stm_len 条
             daily_block = {
                 "type": "daily",
+                "date": date,
                 "summary": daily_summary,
                 "speakers": list(yesterday_speakers_set),  # 保留昨天对话的所有 speakers
             }

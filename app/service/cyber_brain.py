@@ -33,7 +33,7 @@ from app.repository.relationship_repository import (
     relationship_repository,
 )
 from app.service.memory_gate_service import memory_gate_service
-from app.service.subjectivity_service import describe_state, render_situation, subjectivity_service
+from app.service.subjectivity_service import describe_state, now_line, render_situation, subjectivity_service
 from app.service.persona_manager import persona_manager
 from app.service.agent_life_event_service import agent_life_event_service
 from app.service.prefrontal_lobe_memory import prefrontal_lobe_memory, format_records
@@ -61,7 +61,10 @@ SELF_SPEAKER = "我"
 SILENCE_RECORD = "（没有接话）"
 
 # 括号包裹的动作/神态/语气旁白，如"（叹气）""(语气带着火气)"
-STAGE_DIRECTION = re.compile(r"[（(][^（）()]{1,30}[）)]")
+# 旁白 = 单独成句的括号：在开头，或紧跟在句末标点后（"（叹气）我同意。""好吧。（转身走开）"）。
+# 夹在句子中间的括号承担信息（"版本 v1.2（2024 年发布）""把 (a + b) 打印出来"），不是旁白，保留。
+# 句中旁白（"我（叹气）同意"）在形态上和正常括号分不开，宁可漏删也不误删内容，靠 System3 提示词约束
+STAGE_DIRECTION = re.compile(r"(^|(?<=[。！？!?…~～]))\s*[（(][^（）()]{1,30}[）)]")
 
 # 谎言标记：System2在撒谎的句子末尾加[谎言]（兼容全角括号）
 LIE_TAG = re.compile(r"\s*[\[【]谎言[\]】]")
@@ -85,9 +88,58 @@ def parse_lies(text: str) -> Tuple[str, List[str]]:
     return LIE_TAG.sub("", text).strip(), lies
 
 
-def _format_memories(memories: List[Dict[str, Any]], empty: str) -> str:
-    lines = [f"- {m.get('memory', '')}" for m in memories if m.get("memory")]
+def _format_memories(memories: List[Dict[str, Any]], empty: str, numbered: bool = False) -> str:
+    """numbered：给 System2 用，按 [E1][E2]… 编号，System2 在计划里引用编号，代码再按编号把原文交给 System3。"""
+    items = [m for m in memories if m.get("memory")]
+    if numbered:
+        lines = [f"[E{i}] {m['memory']}" for i, m in enumerate(items, 1)]
+    else:
+        lines = [f"- {m['memory']}" for m in items]
     return "\n".join(lines) if lines else empty
+
+
+# 编号常紧挨中文（"参考E1中"），\b 会把中文当单词字符而失效，所以只按 ASCII 字母数字判断边界
+EPISODE_REF = re.compile(r"\[?(?<![A-Za-z0-9])E(\d{1,2})(?![0-9])\]?")
+
+
+def _referenced_episode_items(decision: Dict[str, Any], episodic: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """System2 在"补充""核心意思"里引用的经历编号 -> 那几条经历（按编号顺序、去重；编号越界的忽略）"""
+    items = [m for m in episodic if m.get("memory")]
+    text = " ".join(str(decision.get(k, "")) for k in ("core", "extra"))
+    picked: List[Dict[str, Any]] = []
+    for n in dict.fromkeys(int(x) for x in EPISODE_REF.findall(text)):
+        if 1 <= n <= len(items):
+            picked.append(items[n - 1])
+    return picked
+
+
+def _referenced_episodes(decision: Dict[str, Any], episodic: List[Dict[str, Any]]) -> List[str]:
+    """引用的经历内容（不带编号：编号只在 System2 和代码之间使用，System3 看到编号会把它当成能说出口的词）"""
+    return [m["memory"] for m in _referenced_episode_items(decision, episodic)]
+
+
+def _told_episode_ids(records: List[Dict[str, Any]], speaker: Optional[str]) -> set:
+    """
+    工作记忆里"我"已经对这个人讲过的经历 id。
+    只看对同一个人讲的：讲给别人听过的，对这个人再讲一次是正常的。
+    工作记忆里虽然有自己说过的原话，但 System2 对不上"这条候选就是我刚讲过的那件"，
+    仿真里同一段经历被连讲三轮、两轮一字不差；在候选里标"刚才讲过"，System2 照样会选，
+    所以讲过的不进编号候选，单独列出（见 _format_recall）
+    """
+    told = set()
+    for r in records:
+        t = r.get("told")
+        if t and t.get("to") == speaker:
+            told.update(t.get("ids") or [])
+    return told
+
+
+def _strip_episode_refs(text: str) -> str:
+    """去掉 System2 文本里的经历编号（E1、[E2]、E1/E3），编号对应的内容另行交给 System3"""
+    ref = r"\[?(?<![A-Za-z0-9])E\d{1,2}(?![0-9])\]?"
+    text = re.sub(rf"{ref}(\s*[/、,，和及]\s*{ref})*", "", text)
+    text = re.sub(r"[（(]\s*[)）]", "", text)
+    return re.sub(r"^[\s，,、：:；;]+", "", text).strip()
 
 
 def _confidence_label(confidence: Optional[float]) -> str:
@@ -244,7 +296,8 @@ def _recalls_past(emotion: Dict[str, Any]) -> bool:
 
 
 def _format_recall(emotion: Dict[str, Any], episodic: List[Dict[str, Any]], limit: int,
-                   as_candidates: bool = False) -> str:
+                   as_candidates: bool = False, numbered: bool = False,
+                   told: Optional[List[Dict[str, Any]]] = None) -> str:
     """
     想起的往事，以及"我记得的边界"。直觉计划和 System2 共用。
 
@@ -254,10 +307,13 @@ def _format_recall(emotion: Dict[str, Any], episodic: List[Dict[str, Any]], limi
     - as_candidates：不管是否判为在说往事，都按"候选"呈现（给 System2 用：System1 常把"你觉得我上次给你的稿子
       怎么样"判成征求意见，识别不出是在说往事，而这句说明对任何一句话都成立）
     """
-    memories = _format_memories(episodic[:limit], "")
+    memories = _format_memories(episodic[:limit], "", numbered=numbered)
+    # 刚才已经对此刻这个人讲过的经历：不编号、不能再选来讲，只让我知道讲过了（对方追问时照刚才说过的接着说）
+    told_lines = "\n".join(f"- {m['memory']}" for m in (told or []) if m.get("memory"))
+    told_block = f"\n刚才已经跟对方讲过的经历（不再重讲；对方追问时，照刚才说过的接着说）：\n{told_lines}" if told_lines else ""
     past = _recalls_past(emotion)
     if not memories:
-        return "对方说的是过去的事，但我想不起和这件事有关的具体经历。" if past else ""
+        return (("对方说的是过去的事，但我想不起和这件事有关的具体经历。" if past else "") + told_block).strip()
     if past:
         head = "对方说的是过去的事。我能想起的往事（按相关程度排列，不一定有对方说的那件）："
     elif as_candidates:
@@ -266,7 +322,7 @@ def _format_recall(emotion: Dict[str, Any], episodic: List[Dict[str, Any]], limi
         head = "我想起的相关往事："
     tail = ("这就是我记得的全部：对方提到的过去的事不在里面，就是我想不起来；在里面的，没写到的部分我也不知道。"
             if past or as_candidates else "这就是我记得的全部，没写到的部分我不知道。")
-    return f"{head}\n{memories}\n{tail}"
+    return f"{head}\n{memories}\n{tail}{told_block}"
 
 
 def _choose_route(
@@ -417,20 +473,28 @@ def _parse_decision(text: str) -> Optional[Dict[str, Any]]:
     return decision
 
 
-def _format_decision(decision: Dict[str, Any]) -> str:
-    """System2决策 -> System3的行为计划。"心里想"只服务于决策，不交给System3，避免它把理由都说出来"""
-    lines = [f"我决定：{decision.get('action', '')}",
-             f"核心意思：{decision.get('core') or '（无）'}"]
-    if decision.get("extra"):
-        lines.append(f"补充（可说可不说）：{decision['extra']}")
+def _format_decision(decision: Dict[str, Any], episodic: Optional[List[Dict[str, Any]]] = None) -> str:
+    """
+    System2决策 -> System3的行为计划。
+    - "心里想"只服务于决策，不交给System3，避免它把理由都说出来
+    - "事实来源"只给代码校验和 trace 用，不交给 System3
+    - 经历编号在这里换成经历内容：System3 一个编号都看不到
+    """
+    lines = [f"我决定：{_strip_episode_refs(decision.get('action', ''))}",
+             f"核心意思：{_strip_episode_refs(decision.get('core', '')) or '（无）'}"]
+    extra = _strip_episode_refs(decision.get("extra", ""))
+    if extra:
+        lines.append(f"补充（可说可不说）：{extra}")
     if decision.get("withhold"):
-        lines.append(f"心里有但不说出口：{decision['withhold']}")
+        lines.append(f"心里有但不说出口：{_strip_episode_refs(decision['withhold'])}")
     if decision.get("manner"):
         lines.append(f"分寸：{decision['manner']}")
     if decision.get("lies"):
         lines.append(f"要说的假话：{'；'.join(decision['lies'])}")
-    if decision.get("source"):
-        lines.append(f"事实来源：{decision['source']}")
+    # System3 拿不到全部记忆；只把 System2 选中要讲的那几条交给它，讲经历时有据可依，不用自己补细节
+    episodes = _referenced_episodes(decision, episodic or [])
+    if episodes:
+        lines.append("我记得的这件事（帮我回忆用，不是要念的稿子）：\n" + "\n".join(f"- {e}" for e in episodes))
     # 和直觉计划一样带上时序事实：System2 决定"我来办"，System3 仍会说成"已告知"，因为它不知道这一轮什么都还没做
     lines.append(THIS_TURN_FACT)
     return "\n".join(lines)
@@ -636,6 +700,7 @@ class CyberBrain:
 
         route, route_reason = _choose_route(emotion, requires_knowledge, speaker_known, episodic_cue)
         decision: Optional[Dict[str, Any]] = None
+        s2_episodic = episodic
         if route == ROUTE_FAST:
             # 召回了但不相关到"被勾起"的程度，fast 路径不带
             episodic = []
@@ -645,12 +710,16 @@ class CyberBrain:
         else:
             t0 = time.perf_counter()
             logger.info(f"[WorkingMemoryDebug] agent={agent_id}, working_memory length={len(working_memory)}, content={working_memory[:200]}")
+            # 刚才已经对这个人讲过的经历不进 System2 的编号候选（编号、引用、讲述记录都按 s2_episodic）
+            told_ids = _told_episode_ids(wm_records, speaker or "user")
+            s2_episodic = [m for m in episodic if m.get("id") not in told_ids]
             decision = await self._system2(
-                agent_id, brief, emotion, episodic, knowledge, working_memory, signal, speaker_info, state_and_situation
+                agent_id, brief, emotion, s2_episodic, knowledge, working_memory, signal, speaker_info, state_and_situation,
+                told=[m for m in episodic if m.get("id") in told_ids],
             )
             timings["system2"] = (time.perf_counter() - t0) * 1000
             # System2失败时退化为直觉计划，保证总能说出话
-            plan = (_format_decision(decision) if decision
+            plan = (_format_decision(decision, s2_episodic) if decision
                     else _quick_plan(emotion, episodic, knowledge, knowledge_gap, situation=situation_text))
 
         silent = bool(decision and decision.get("silent"))
@@ -670,9 +739,15 @@ class CyberBrain:
             # System3 漏标时，用System2决定的假话兜底，保证"我"记得自己撒过谎
             lies = [str(x) for x in decision["lies"]]
 
-        # "我"的回应也是正在经历的对话，写入工作记忆，下一轮才能接得上；沉默也是回应
+        # "我"的回应也是正在经历的对话，写入工作记忆，下一轮才能接得上；沉默也是回应。
+        # 这一轮讲了哪几段经历、讲给谁，一并记下，下一轮 System2 的候选里会标出"刚才已经讲过"
+        told = None
+        if decision and response:
+            ids = [m["id"] for m in _referenced_episode_items(decision, s2_episodic) if m.get("id")]
+            if ids:
+                told = {"to": speaker or "user", "ids": ids}
         await prefrontal_lobe_memory.append(
-            agent_id, response or SILENCE_RECORD, role="assistant", speaker=SELF_SPEAKER, lies=lies,
+            agent_id, response or SILENCE_RECORD, role="assistant", speaker=SELF_SPEAKER, lies=lies, told=told,
         )
 
         # 主体性观测：处境进了哪些系统（System3 不给处境；System2 只在 deliberate 路径调用）
@@ -890,7 +965,14 @@ class CyberBrain:
         validated_parts = []
         for event, source in matches:
             # 如果标注为记忆ID，但该ID不在召回的记忆中，自动改为"推测"
-            if source.startswith("memory_") or source.startswith("mem_") or source.isdigit():
+            e_ref = re.fullmatch(r"\[?E(\d{1,2})\]?", source)
+            if e_ref:
+                if not 1 <= int(e_ref.group(1)) <= len([m for m in episodic if m.get("memory")]):
+                    logger.warning(f"Invalid episode ref in fact source: [{event}]={source}, changed to '推测'")
+                    validated_parts.append(f"[{event}]=推测")
+                else:
+                    validated_parts.append(f"[{event}]={source}")
+            elif source.startswith("memory_") or source.startswith("mem_") or source.isdigit():
                 if source not in valid_ids:
                     logger.warning(f"Invalid memory ID in fact source: [{event}]={source}, changed to '推测'")
                     validated_parts.append(f"[{event}]=推测")
@@ -915,7 +997,8 @@ class CyberBrain:
         working_memory: str,
         signal: str,
         speaker_info: str,
-        situation_summary: str
+        situation_summary: str,
+        told: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         社交决策：persona + 信条 + 本能反应 + 情景记忆 + 技能 + 工作记忆 + 主体性上下文 -> 此刻采取的社交行为
@@ -936,8 +1019,9 @@ class CyberBrain:
         brief_formatted = _format_memories(brief, "（暂无）")
         # System2 一律按"召回只是候选"呈现：System1 常把"你觉得我上次给你的稿子怎么样"这类话判成征求意见、普通提问，
         # 识别不出是在说往事；而"不一定有对方说的那件、不在里面就是没有记忆"对任何一句话都成立
-        episodic_formatted = (_format_recall(emotion, episodic, len(episodic), as_candidates=True)
-                              if episodic else "（没有想起相关的经历）")
+        episodic_formatted = (_format_recall(emotion, episodic, len(episodic), as_candidates=True, numbered=True,
+                                             told=told)
+                              if episodic else _format_recall(emotion, [], 0, told=told) or "（没有想起相关的经历）")
 
         # Debug: 打印召回的记忆内容（帮助排查事实来源问题）
         logger.info(f"[System2 Input Debug] agent={agent_id}, brief count={len(brief)}, episodic count={len(episodic)}")
@@ -945,6 +1029,7 @@ class CyberBrain:
             logger.info(f"[Brief Memories] {[m.get('memory', '')[:100] for m in brief[:3]]}")
 
         user_content = SYSTEM2_USER_TEMPLATE.format(
+            now=now_line(),
             situation_summary=situation_summary,
             brief=brief_formatted,
             instinct=_format_instinct(emotion),
@@ -1009,6 +1094,7 @@ class CyberBrain:
             {"role": "system", "content": SYSTEM3_PROMPT.format(
                 self_identity=persona["system1"], speaking_manner=persona["speaking_manner"])},
             {"role": "user", "content": SYSTEM3_USER_TEMPLATE.format(
+                now=now_line(),
                 speaker_info=speaker_info,
                 overall_state=overall_state or "【当前整体状态】\n（无）",
                 working_memory=working_memory or "（无）",
@@ -1032,10 +1118,17 @@ class CyberBrain:
     def _only_spoken(text: str) -> str:
         """
         兜底：去掉模型偶尔夹带的括号旁白（如"（叹气）""（语气带着火气）"）和包裹整句的引号。
-        说出口的话里几乎不会出现括号，提示词约束不住时由这里保证只剩原话。
+        只删单独成句的括号（见 STAGE_DIRECTION），句中括号是正常内容（补充说明、年份、代码），原样保留。
         整段都是旁白（如"（沉默地转身走开）"）时返回空串，即"我"没有说话。
         """
-        cleaned = STAGE_DIRECTION.sub("", text).strip()
+        cleaned = text.strip()
+        while True:  # 连着几段旁白（"（叹气）（转身）好吧"）逐段删
+            stripped = STAGE_DIRECTION.sub("", cleaned).strip()
+            if stripped == cleaned:
+                break
+            cleaned = stripped
+        # 删掉开头旁白后留下的悬空标点（"（叹气），好吧" -> "好吧"）
+        cleaned = re.sub(r"^[，,、；;：:]+\s*", "", cleaned)
         if len(cleaned) >= 2 and cleaned[0] in "“\"" and cleaned[-1] in "”\"":
             cleaned = cleaned[1:-1].strip()
         if cleaned != text:
