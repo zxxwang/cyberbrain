@@ -10,6 +10,8 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from bson import ObjectId
+
 from app.client.mongodb_client import mongodb_client
 from app.config.settings import settings
 
@@ -201,6 +203,100 @@ class AgentLifeEventRepository:
         except Exception as e:
             logger.error(f"Failed to count events: {e}", exc_info=True)
             return 0
+
+    async def find_conversation(
+        self,
+        agent_a: str,
+        agent_b: str,
+        after: Optional[str] = None,
+        limit: int = 50,
+        b_name_in_a: Optional[str] = None,
+        a_name_in_b: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        两个 agent 之间说过的话，按说出的先后排列。
+
+        一句话只取说话人那一份记录：
+        - react_output：回应对方（data.speaker 是对方）
+        - proactive_talk：主动对对方开口（data.to 是对方）
+        听话人那边的 react_input 是同一句话的另一份，不取，否则主动开口的话会出现两遍。
+        生命事件的 _id 按写入顺序递增，deliver 先记主动开口再调用对方，所以按 _id 排序就是对话顺序。
+
+        Args:
+            after: 增量游标（上次返回的最后一条的 id），只返回这之后的；不传时返回最近的 limit 条
+            b_name_in_a / a_name_in_b: 双方互相怎么称呼，默认就是对方的 agent_id
+        Returns:
+            事件原文（不含 trace），按 _id 正序；MongoDB 未连接或出错时返回空列表
+        """
+        if not mongodb_client.is_connected:
+            logger.warning("MongoDB not connected")
+            return []
+        b_name_in_a = b_name_in_a or agent_b
+        a_name_in_b = a_name_in_b or agent_a
+        query: Dict[str, Any] = {"$or": [
+            {"agent_id": agent_a, "event_type": "react_output", "data.speaker": b_name_in_a},
+            {"agent_id": agent_b, "event_type": "react_output", "data.speaker": a_name_in_b},
+            {"agent_id": agent_a, "event_type": "proactive_talk", "data.to": b_name_in_a},
+            {"agent_id": agent_b, "event_type": "proactive_talk", "data.to": a_name_in_b},
+        ]}
+        if after:
+            query["_id"] = {"$gt": ObjectId(after)}
+        try:
+            collection = mongodb_client.get_collection(self.collection_name)
+            projection = {"trace": 0}
+            if after:
+                events = await collection.find(query, projection).sort("_id", 1).limit(limit).to_list(length=limit)
+            else:
+                # 首次打开：取最近的 limit 条，再按先后排
+                events = await collection.find(query, projection).sort("_id", -1).limit(limit).to_list(length=limit)
+                events.reverse()
+            return events
+        except Exception as e:
+            logger.error(f"Failed to find conversation {agent_a} <-> {agent_b}: {e}", exc_info=True)
+            return []
+
+    async def find_group_conversation(
+        self,
+        participants: List[str],
+        after: Optional[str] = None,
+        limit: int = 50,
+        since: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        一组 agent 之间说过的话（多人对话），按说出的先后排列。规则同 find_conversation：
+        只取说话人那一份——回应其他参与者的 react_output、对其他参与者主动开口的 proactive_talk（to 可以是列表）。
+
+        Args:
+            after: 增量游标；不传时从 since 往后取最早的 limit 条
+            limit: 最多取多少条
+            since: 会话的开始时间（UTC datetime）：只取这之后说的话，会话开始前的旧对话不会混进来
+        Returns:
+            事件原文（不含 trace），按 _id 正序；MongoDB 未连接或出错时返回空列表
+        """
+        if not mongodb_client.is_connected:
+            logger.warning("MongoDB not connected")
+            return []
+        query: Dict[str, Any] = {"$or": [
+            {"agent_id": p, "event_type": "react_output", "data.speaker": {"$in": [q for q in participants if q != p]}}
+            for p in participants
+        ] + [
+            {"agent_id": p, "event_type": "proactive_talk", "data.to": {"$in": [q for q in participants if q != p]}}
+            for p in participants
+        ]}
+        if after:
+            query["_id"] = {"$gt": ObjectId(after)}
+        elif since:
+            query["timestamp"] = {"$gte": since}
+        try:
+            collection = mongodb_client.get_collection(self.collection_name)
+            projection = {"trace": 0}
+            if after:
+                return await collection.find(query, projection).sort("_id", 1).limit(limit).to_list(length=limit)
+            # 从会话开始往后取：翻页交给 after，不能像两个人那样"取最近的 limit 条"，否则会话长了第一页就漏
+            return await collection.find(query, projection).sort("_id", 1).limit(limit).to_list(length=limit)
+        except Exception as e:
+            logger.error(f"Failed to find group conversation {participants}: {e}", exc_info=True)
+            return []
 
     async def get_all_agent_ids(self) -> List[str]:
         """获取所有有事件记录的 Agent ID 列表"""

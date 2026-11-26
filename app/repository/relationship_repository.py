@@ -3,19 +3,17 @@
 
 Key:   agent:{agent_id}:relationships
 Field: 人名（对方在"我"这里的称呼，也是对话时 speaker 的名字）
-Value: JSON {"kind": "human"|"agent", "agent_id": 对方的 agent_id（kind=agent 时必填）,
-             "relationship": "关系类型", "description": "关系描述",
+Value: JSON {"relationship": "关系类型", "description": "关系描述",
              "profile": {槽位: {"value", "text", "stated_at", "mentions", "history"}}}
 
-kind 区分对方是真人还是另一个 agent，决定"我"主动联系对方的方式：
-- human：写入发件箱（outbox），由前端通过 fetch_talk 取走
-- agent：用 agent_id 调用对方的 react
+关系里不记录对方是真人还是 agent：主动联系时按名字是否是系统里某个 agent 的 agent_id 判断（见 agent_directory）。
+旧数据里的 kind / agent_id 字段读取时忽略。
 
 profile 是"我认识的这个人"：对话中对方主动提到的、稳定的个人信息（住址、职业、家人、忌讳……），
 按受控槽位存放，和 relationship / description（关系本身）分开，互相不覆盖。它和关系描述共用一个 key，
 不额外开 key；旧数据没有 profile 字段时读出来为空。
 
-兼容旧格式：Value 是纯字符串 "关系类型，描述" 时，按 kind=human 解析。
+兼容旧格式：Value 是纯字符串 "关系类型，描述" 时，按"关系类型，描述"拆开。
 """
 import json
 import re
@@ -23,10 +21,6 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from app.client.redis_client import redis_client
-
-KIND_HUMAN = "human"
-KIND_AGENT = "agent"
-KINDS = (KIND_HUMAN, KIND_AGENT)
 
 # 个人信息的受控槽位：只有这些属性会写进 profile。对话里高频出现，靠固定槽位才能可靠地去重和更新
 PROFILE_SLOTS = (
@@ -42,16 +36,13 @@ def _key(agent_id: str) -> str:
 
 
 def _parse(raw: Optional[str]) -> Optional[Dict]:
-    """Redis 里的值 → 结构化记录。旧格式（纯字符串）按 human 解析"""
+    """Redis 里的值 → 结构化记录。兼容旧格式（纯字符串），旧数据里的 kind / agent_id 忽略"""
     if raw is None:
         return None
     if raw.lstrip().startswith("{"):
         try:
             data = json.loads(raw)
-            kind = data.get("kind") if data.get("kind") in KINDS else KIND_HUMAN
             return {
-                "kind": kind,
-                "agent_id": data.get("agent_id") if kind == KIND_AGENT else None,
                 "relationship": data.get("relationship", ""),
                 "description": data.get("description", ""),
                 "profile": data.get("profile") or {},
@@ -59,8 +50,7 @@ def _parse(raw: Optional[str]) -> Optional[Dict]:
         except json.JSONDecodeError:
             pass
     relationship, _, description = raw.partition("，")
-    return {"kind": KIND_HUMAN, "agent_id": None, "relationship": relationship, "description": description,
-            "profile": {}}
+    return {"relationship": relationship, "description": description, "profile": {}}
 
 
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -201,30 +191,18 @@ class RelationshipRepository:
         person_name: str,
         relationship: str,
         description: str = "",
-        kind: str = KIND_HUMAN,
-        target_agent_id: Optional[str] = None,
         profile: Optional[Dict] = None,
     ) -> None:
         """
         添加/覆盖一条关系。
 
         Args:
-            kind: human（真人）或 agent（另一个 agent）
-            target_agent_id: kind=agent 时对方的 agent_id，必填；kind=human 时必须为空
             profile: 该人的个人信息；不传时保留已有的，不会被覆盖清空
         """
-        if kind not in KINDS:
-            raise ValueError(f"kind 必须是 {KINDS} 之一，收到 {kind!r}")
-        if kind == KIND_AGENT and not target_agent_id:
-            raise ValueError(f"关系「{person_name}」的 kind=agent，必须提供对方的 agent_id")
-        if kind == KIND_HUMAN and target_agent_id:
-            raise ValueError(f"关系「{person_name}」的 kind=human，不能提供 agent_id")
         if profile is None:
             # 更新关系时不传 profile：保留原有的人信息，不能因为改关系把积累的资料清掉
             profile = (await self.get(agent_id, person_name) or {}).get("profile") or {}
         value = json.dumps({
-            "kind": kind,
-            "agent_id": target_agent_id if kind == KIND_AGENT else None,
             "relationship": relationship,
             "description": description or "",
             "profile": profile,

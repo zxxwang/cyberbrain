@@ -62,6 +62,20 @@ end
 return 0
 """
 
+# 主动找另一个 agent 说话时，对方的回复由 deliver 先写进"我"的工作记忆，并标上 awaiting_reply。
+# 之后如果有人让"我"接着回应这句话（react 的 signal 就是它），不再重复追加，而是认领这条记录：
+# 最后一条原文是同一个人说的同一句话、且带着标记时，去掉标记并返回它的 id；否则返回空串
+_CLAIM_SCRIPT = """
+local raw = redis.call('LINDEX', KEYS[1], -1)
+if not raw then return '' end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' or not rec['awaiting_reply'] then return '' end
+if rec['content'] ~= ARGV[1] or rec['speaker'] ~= ARGV[2] then return '' end
+rec['awaiting_reply'] = nil
+redis.call('LSET', KEYS[1], -1, cjson.encode(rec))
+return rec['id'] or ''
+"""
+
 
 _WEEKDAYS = "一二三四五六日"
 
@@ -119,6 +133,7 @@ class PrefrontalLobeMemory:
         lies: Optional[List[str]] = None,
         record_id: Optional[str] = None,
         told: Optional[Dict[str, Any]] = None,
+        awaiting_reply: bool = False,
     ) -> int:
         """
         追加一条短时记忆（热路径：一次RPUSH）
@@ -127,6 +142,7 @@ class PrefrontalLobeMemory:
             lies: content中"我"有意撒谎的句子，渲染上下文时会重新标出，供圆谎和每日巩固识别
             record_id: 记录 id，不传时自动生成；调用方需要稍后给这条记录打标签时传入
             told: 这句话里讲了哪几段经历 {"to": 讲给谁, "ids": [经历 id]}，下一轮 System2 据此标出"刚才已经讲过"
+            awaiting_reply: 对方（另一个 agent）回"我"的话，还等着"我"接；之后 react 这句话时认领这条，不再重复写（见 claim_awaiting）
 
         Returns:
             追加后stm的长度
@@ -143,11 +159,27 @@ class PrefrontalLobeMemory:
             record["lies"] = lies
         if told:
             record["told"] = told
+        if awaiting_reply:
+            record["awaiting_reply"] = True
         length = await redis_client.rpush(stm_key(agent_id), json.dumps(record, ensure_ascii=False))
 
         if length > settings.PFC_STM_MAX_LEN:
             self._spawn(self.compress(agent_id))
         return length
+
+    async def claim_awaiting(self, agent_id: str, content: str, speaker: str) -> Optional[str]:
+        """
+        最后一条原文是 speaker 说的 content、且还等着"我"接（awaiting_reply）时，认领它：去掉标记，返回记录 id。
+        react 用它避免把 deliver 已经写过的对方回复再写一遍。没有可认领的返回 None
+        """
+        try:
+            rid = await redis_client.client.eval(_CLAIM_SCRIPT, 1, stm_key(agent_id), content, speaker)
+        except Exception as e:
+            logger.warning(f"Claim awaiting PFC record failed for {agent_id}: {e}")
+            return None
+        if isinstance(rid, bytes):
+            rid = rid.decode()
+        return rid or None
 
     async def tag(self, agent_id: str, record_id: str, tags: Dict[str, Any]) -> bool:
         """给 stm 里的一条记录合并标签（如 Memory Gate 的重要度、System1 的情绪）。记录已被压缩时返回 False"""

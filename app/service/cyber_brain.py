@@ -624,9 +624,12 @@ class CyberBrain:
         # 3. 写入新信号到工作记忆，并获取完整上下文
         t_pfc = time.perf_counter()
         # 记录 id：Memory Gate 和 System1 稍后给这条记录打上重要度、情绪标签，整理经历时参考
-        signal_record_id = uuid.uuid4().hex[:12]
-        await prefrontal_lobe_memory.append(agent_id, signal, role="user", speaker=speaker or "user",
-                                            record_id=signal_record_id)
+        # 对方（另一个 agent）回我的话已经由 deliver 写进工作记忆、等着我接时，认领那条，不再重复写
+        signal_record_id = await prefrontal_lobe_memory.claim_awaiting(agent_id, signal, speaker or "user")
+        if not signal_record_id:
+            signal_record_id = uuid.uuid4().hex[:12]
+            await prefrontal_lobe_memory.append(agent_id, signal, role="user", speaker=speaker or "user",
+                                                record_id=signal_record_id)
         wm_records = await prefrontal_lobe_memory.get_records(agent_id)
         working_memory = format_records(wm_records)
         # System1 只给最近几条原文（不含刚写入的本句），控制长度，又能理解"需要""好的"这类省略回答

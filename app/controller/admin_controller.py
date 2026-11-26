@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from app.common.response import APIResponse
 from app.config.runtime_config import RuntimeConfigError, list_runtime_configs, update_runtime_configs
@@ -32,6 +32,7 @@ from app.service.subjectivity_service import subjectivity_service
 from app.service.agent_life_event_service import agent_life_event_service
 from app.client.redis_client import redis_client
 from app.service.persona_manager import PERSONA_KEY_PREFIX
+from app.service.agent_directory import list_agent_ids
 from app.service.prefrontal_lobe_memory import stm_key, compress_key
 
 logger = logging.getLogger(__name__)
@@ -75,18 +76,7 @@ class Relationship(BaseModel):
     person_name: str = Field(..., description="人名（对方在我这里的称呼，也是对话时 speaker 的名字）")
     relationship: str = Field(..., description="关系类型，如'同事'/'上级'/'朋友'/'家人'")
     description: str = Field(default="", description="关系描述，如'关系一般，比较严格'")
-    kind: Literal["human", "agent"] = Field(
-        default="human", description="对方是真人（human）还是另一个 agent（agent）。决定主动联系的方式："
-                                     "human 写入发件箱由 fetch_talk 取走，agent 调用对方的 react")
-    agent_id: Optional[str] = Field(default=None, description="kind=agent 时对方的 agent_id，必填；kind=human 时不能填")
-
-    @model_validator(mode="after")
-    def _check_kind(self):
-        if self.kind == "agent" and not (self.agent_id or "").strip():
-            raise ValueError(f"关系「{self.person_name}」的 kind=agent，必须提供 agent_id")
-        if self.kind == "human" and self.agent_id:
-            raise ValueError(f"关系「{self.person_name}」的 kind=human，不能提供 agent_id")
-        return self
+    # 对方是真人还是 agent 不在这里配置：主动联系时按名字是否是系统里某个 agent 的 agent_id 判断（见 agent_directory）
 
 
 class SituationInit(BaseModel):
@@ -143,20 +133,10 @@ class InitializeAgentRequest(BaseModel):
 @router.get("/agents", response_model=APIResponse[List[str]])
 async def list_agents():
     """
-    获取所有agent列表
-
-    以 Redis 中的 persona 和 subject_context 取并集：
-    - persona:{id}:system1  initialize_agent 传了 persona 就会写
-    - subject_context:{id}  initialize_agent 传了 situation/overall_state/thoughts/tasks，或该 agent 发生过对话就会写
-    不用 Qdrant episodic：没有情景记忆、mem0 没抽出内容或记忆已被衰减删除的 agent 都会漏掉
+    获取所有agent列表：Redis 中 persona 和 subject_context 的并集，见 agent_directory
     """
     try:
-        context_prefix = f"{subjectivity_service.redis_key_prefix}:"
-        persona_keys = await redis_client.scan_keys(f"{PERSONA_KEY_PREFIX}*:system1")
-        context_keys = await redis_client.scan_keys(f"{context_prefix}*")
-        agent_ids = {k[len(PERSONA_KEY_PREFIX):-len(":system1")] for k in persona_keys}
-        agent_ids |= {k[len(context_prefix):] for k in context_keys}
-        return APIResponse(data=sorted(agent_ids))
+        return APIResponse(data=await list_agent_ids())
     except Exception as e:
         logger.error(f"Failed to list agents: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -345,8 +325,6 @@ async def _initialize_agent(request: InitializeAgentRequest):
                     person_name=rel.person_name,
                     relationship=rel.relationship,
                     description=rel.description,
-                    kind=rel.kind,
-                    target_agent_id=rel.agent_id,
                 )
                 relationship_success += 1
             except Exception as e:
@@ -512,7 +490,7 @@ async def get_agent_info(agent_id: str):
     返回：
     - persona: {system1, system2, speaking_manner}
     - capabilities: ["web_search", ...]（未开启时为空列表）
-    - relationships: [{person_name, relationship, description, kind, agent_id}]
+    - relationships: [{person_name, relationship, description}]
     - situation: {current_activity, time_sensitive_events, ongoing_states, attention_focus}
     - overall_state: {mood, stress, energy}（按时间结算后的当前值）；overall_state_baseline: 基线
     - thoughts: [{content, trigger, intensity}]
@@ -559,8 +537,6 @@ async def get_agent_info(agent_id: str):
                     "person_name": person_name,
                     "relationship": rel["relationship"],
                     "description": rel["description"],
-                    "kind": rel["kind"],
-                    "agent_id": rel["agent_id"],
                 })
         except Exception as e:
             logger.warning(f"Failed to get relationships for {agent_id}: {e}")
@@ -798,8 +774,6 @@ async def update_agent(agent_id: str, request: UpdateAgentRequest):
                     person_name=rel.person_name,
                     relationship=rel.relationship,
                     description=rel.description,
-                    kind=rel.kind,
-                    target_agent_id=rel.agent_id,
                     profile=old_profiles.get(rel.person_name, {}),
                 )
 

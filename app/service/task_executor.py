@@ -303,9 +303,8 @@ class TaskExecutor:
         """
         执行社交任务：主动联系任务里的那个人。
 
-        对方是谁、用什么方式联系，由关系表里的 kind 决定（不靠名字猜）：
-        真人写入发件箱等前端取走，agent 用关系里记录的 agent_id 调用对方的 react。
-        对方不在关系表里时取消任务（不主动联系陌生人，也不会以人名为 agent_id 创建游离数据）
+        用什么方式联系由 outreach_service.deliver 决定：名字是系统里某个 agent 的 agent_id 时调用对方的 react，
+        否则写入发件箱等前端取走。对方不在关系表里时取消任务（不主动联系陌生人）
         """
         related_person = task.get("related_person")
         if not related_person:
@@ -315,7 +314,7 @@ class TaskExecutor:
             return {"success": False, "cancel": True,
                     "result": f"无法主动联系「{related_person}」：不在关系表里"}
 
-        from app.service.outreach_service import outreach_service
+        from app.service.outreach_service import outreach_service, proactive_instinct
         if task.get("source") == "thought":
             # 念头转来的联系：没答应过谁，去不去、什么时候去由性格决定。到点了按人格判断此刻会不会去找对方：
             # 现在去 → 执行；晚点 → 留在待办里，下次检查再判断；不会去 → 取消（想过、最后没找）。
@@ -336,6 +335,8 @@ class TaskExecutor:
                     return {"success": False, "cancel": True,
                             "result": f"想过联系{related_person}，一直没去找"}
                 return {"success": False, "deferred": True, "result": f"想联系{related_person}，但不是现在"}
+            instinct = proactive_instinct(related_person, committed=False, intensity=task.get("intensity"),
+                                          probs=probs, defer_count=task.get("defer_count", 0))
             plan = (f"我想主动联系对方，起因是我心里一直在想：{task['content']}\n"
                     f"怎么开口、说到什么程度，按我的性格和我们的关系来：可以先找个由头，不必把心里话原样说出来。"
                     f"一两句话。这是我主动开口，对方刚才没有说话。")
@@ -350,9 +351,12 @@ class TaskExecutor:
                     and int(task.get("defer_count", 0)) < settings.TODO_DEFER_MAX):
                 await subjectivity_service.defer_task(agent_id, task["task_id"])
                 return {"success": False, "deferred": True, "result": f"该联系{related_person}了，但不是现在"}
+            instinct = proactive_instinct(related_person, committed=True, intensity=task.get("intensity"),
+                                          defer_count=task.get("defer_count", 0))
             plan = (f"我主动联系对方，为了这件事：{task['content']}。\n"
                     f"直接说明来意，一两句话。这是我主动开口，对方刚才没有说话。")
-        message = await outreach_service.deliver(agent_id, related_person, plan, source="task", ref=task["task_id"])
+        message = await outreach_service.deliver(agent_id, related_person, plan, source="task", ref=task["task_id"],
+                                                 instinct=instinct)
         if not message:
             return {"success": False, "result": "没有说出口"}
 

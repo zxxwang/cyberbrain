@@ -6,9 +6,10 @@ Outreach Service: agent 主动触达（主动开口说话）
 - 社交待办：要找某人的待办到点了（来自念头的，先由人格判断此刻去不去找，见 willingness_to_reach_out）。
   念头不当场说出口，想找某人一律先转成待办，经过去重
 
-投递方式由关系表里对方的 kind 决定（不靠名字推测）：
-- human：写入发件箱 outbox:{agent_id}:{人名}，前端通过 GET /brain/fetch_talk 取走（取走即删除）
-- agent：用关系里记录的 agent_id 调用对方的 react，"我"作为说话人
+投递方式按对方的名字是不是系统里某个 agent 的 agent_id 决定（见 agent_directory）：
+- 是 agent：直接调用对方的 react，"我"的 agent_id 作为说话人
+- 不是：当作真人，写入发件箱 outbox:{agent_id}:{人名}，前端通过 GET /brain/fetch_talk 取走（取走即删除）。
+  发件箱只保留 OUTBOX_TTL_SECONDS（5 分钟）：前端很久没来取时，下次打开对话框不会一下弹出一堆过时的话
 - 不在关系表里：不主动联系（陌生人），等对方下次来问
 
 说出口的话由 System3 按"我"的说话习惯生成；说完写入"我"的工作记忆，之后的对话知道自己已经说过。
@@ -21,7 +22,8 @@ from typing import Any, Dict, List, Optional
 
 from app.client.doubao_client import doubao_client
 from app.client.redis_client import redis_client
-from app.repository.relationship_repository import KIND_AGENT, KIND_HUMAN, relationship_repository
+from app.repository.relationship_repository import relationship_repository
+from app.service.agent_directory import is_agent
 from app.service.agent_life_event_service import agent_life_event_service
 from app.service.persona_manager import persona_manager
 from app.service.prefrontal_lobe_memory import prefrontal_lobe_memory
@@ -31,8 +33,46 @@ logger = logging.getLogger(__name__)
 
 # 发件箱只保留最近的若干条：前端长时间不来取时，不让列表无限增长
 OUTBOX_MAX = 50
+# 发件箱里的话只在 5 分钟内有效：过了这个时间还没被取走，就不再弹给对方（"刚才想跟你说"已经不是刚才了）
+OUTBOX_TTL_SECONDS = 300
 # 主动开口时没有对方说的话，System3 需要一个"此刻对方说"的占位
 PROACTIVE_SIGNAL = "（对方没有说话，这是我主动开口）"
+
+# 没有动机信息时（如任务做完了通知对方）的"此刻的状态"。不写"平静"：没有对方的话可以反应，
+# 不等于我很平静；写成"平静、强度 0"会和整体状态（心情很差、压力很大）互相矛盾
+PROACTIVE_NO_INSTINCT = {"emotion": "没有特别的情绪", "intensity": 0.0, "impulse": "无", "engagement": 0.5}
+
+
+def proactive_instinct(person: str, *, committed: bool, intensity: Optional[float] = None,
+                       probs: Optional[Dict[str, float]] = None, defer_count: int = 0) -> Dict[str, Any]:
+    """
+    主动开口时"我此刻的状态"（System3 的本能反应栏）。
+
+    主动开口时对方没有说话，System1 没有东西可以反应，以前固定给"平静、强度 0、无冲动"：
+    和整体状态矛盾，也丢了开口的情绪——心里挂着的事有多重、想找又犹豫不犹豫、之前拖了几次。
+    这些都在待办和"会不会去找"的判断里，不需要再调用模型：
+    - intensity：念头的紧迫度（答应过的事没有，按中等）
+    - impulse：会不会去找的判断。"现在去找"明显最高是想找，和"晚点"差不多是勉强开口；推迟过几次要说出来
+    - engagement：现在去找的概率（越勉强越不想多说）
+    """
+    defer_count = int(defer_count or 0)
+    delayed = ("，之前好几次想找都没去" if defer_count >= 2 else "，之前想找过一次没去" if defer_count == 1 else "")
+    if committed:
+        return {"emotion": "答应过的事，该去说了", "intensity": 0.5 if intensity is None else float(intensity),
+                "impulse": f"把答应的事告诉{person}" + ("，已经拖了一阵" if defer_count else ""),
+                "engagement": 0.5}
+    now = later = None
+    if probs:
+        now, later = float(probs.get("now", 0.0)), float(probs.get("later", 0.0))
+    if now is None:
+        impulse = f"想去找{person}"
+    elif now - later < 0.15:
+        impulse = f"想找{person}，又有点犹豫"
+    else:
+        impulse = f"想去找{person}"
+    return {"emotion": "心里一直挂着这件事", "intensity": 0.5 if intensity is None else float(intensity),
+            "impulse": impulse + delayed,
+            "engagement": 0.5 if now is None else max(0.0, min(1.0, now))}
 
 
 def outbox_key(agent_id: str, person_name: str) -> str:
@@ -97,19 +137,35 @@ class OutreachService:
             return None
 
     async def fetch_talk(self, agent_id: str, person_name: str) -> List[Dict]:
-        """取走 agent 想对某人说的话（按时间先后），取走即从发件箱删除"""
+        """
+        取走 agent 想对某人说的话（按时间先后），取走即从发件箱删除。
+        key 的过期时间每次写入都会刷新，所以再按每条的 created_at 过滤一次：只返回 5 分钟内说的
+        """
         key = outbox_key(agent_id, person_name)
         async with redis_client.client.pipeline(transaction=True) as pipe:
             pipe.lrange(key, 0, -1)
             pipe.delete(key)
             raw, _ = await pipe.execute()
-        return [json.loads(r) for r in raw]
+        now = datetime.now()
+        messages = []
+        for r in raw:
+            msg = json.loads(r)
+            try:
+                age = (now - datetime.fromisoformat(msg.get("created_at", ""))).total_seconds()
+            except (TypeError, ValueError):
+                age = 0  # 没有时间戳的按刚说的处理
+            if age <= OUTBOX_TTL_SECONDS:
+                messages.append(msg)
+        return messages
 
     # ---------------- 投递 ----------------
 
-    async def deliver(self, agent_id: str, person_name: str, plan: str, source: str, ref: Any = None) -> Optional[Dict]:
+    async def deliver(self, agent_id: str, person_name: str, plan: str, source: str, ref: Any = None,
+                      instinct: Optional[Dict[str, Any]] = None) -> Optional[Dict]:
         """
-        按关系表里对方的 kind 投递"我"主动要说的话。
+        投递"我"主动要说的话：对方的名字是系统里的 agent → 调用对方的 react；否则写进发件箱。
+        Args:
+            instinct: 开口时"我此刻的状态"（见 proactive_instinct）；不传时用 PROACTIVE_NO_INSTINCT
         Returns: 投递记录（含说出口的话），对方不在关系表里或没有说出口时返回 None
         """
         rel = await relationship_repository.get(agent_id, person_name)
@@ -117,7 +173,8 @@ class OutreachService:
             logger.info(f"Outreach skipped for {agent_id}: '{person_name}' is not in relationships (stranger)")
             return None
 
-        text = await self._speak(agent_id, person_name, plan)
+        instinct = instinct or dict(PROACTIVE_NO_INSTINCT)
+        text = await self._speak(agent_id, person_name, plan, instinct)
         if not text:
             return None
 
@@ -128,47 +185,50 @@ class OutreachService:
             "content": text,
             "source": source,
             "ref": ref,
+            "instinct": instinct,  # 开口时的状态，便于回看"为什么这样说"
             "created_at": datetime.now().isoformat(),
         }
-        if rel["kind"] == KIND_HUMAN:
+        if await is_agent(person_name):
+            # 对方是 agent：直接调用对方的 react，说话人是我的 agent_id。
+            # 对方要认得出我，它的关系表里就得用我的 agent_id 记我（与我记它的方式对称）。
+            # 先记下"我说了这句话"再调用对方：生命事件按写入顺序就是对话顺序（开场白在对方回复之前），
+            # 对话查询接口（/brain/conversation）按这个顺序还原两个人的对话
+            from app.service.cyber_brain import cyber_brain
+            message["delivered_via"] = "react"
+            await agent_life_event_service.record_proactive_talk(agent_id=agent_id, message=message)
+            reply = await cyber_brain.react(agent_id=person_name, signal=text, speaker=agent_id)
+            message["reply"] = reply.get("response", "")
+            # 对方的回复也是"我"经历的对话。主动开口只说这一轮，要不要接着回应由对话的驱动方决定：
+            # 让"我"react 这句回复时，react 会认领这条记录（awaiting_reply），不会重复写入工作记忆
+            if message["reply"]:
+                await prefrontal_lobe_memory.append(agent_id, message["reply"], role="user", speaker=person_name,
+                                                    awaiting_reply=True)
+            logger.info(f"Outreach {agent_id} → {person_name} via react ({source}): {text[:60]}")
+            return message
+        else:
+            # 不是系统里的 agent：当作真人，写进发件箱等前端取走，5 分钟没取走就作废
             key = outbox_key(agent_id, person_name)
             async with redis_client.client.pipeline(transaction=True) as pipe:
                 pipe.rpush(key, json.dumps(message, ensure_ascii=False))
                 pipe.ltrim(key, -OUTBOX_MAX, -1)
+                pipe.expire(key, OUTBOX_TTL_SECONDS)
                 await pipe.execute()
             message["delivered_via"] = "outbox"
-        elif rel["kind"] == KIND_AGENT:
-            # 对方是 agent：调用对方的 react。说话人用"对方关系表里对我的称呼"，对方才认得出是谁；
-            # 对方没有记录我时，退回用我的 agent_id
-            from app.service.cyber_brain import cyber_brain
-            my_name = await self._name_known_by(rel["agent_id"], agent_id)
-            reply = await cyber_brain.react(agent_id=rel["agent_id"], signal=text, speaker=my_name)
-            message["delivered_via"] = "react"
-            message["reply"] = reply.get("response", "")
-            # 对方的回复也是"我"经历的对话
-            if message["reply"]:
-                await prefrontal_lobe_memory.append(agent_id, message["reply"], role="user", speaker=person_name)
 
         await agent_life_event_service.record_proactive_talk(agent_id=agent_id, message=message)
         logger.info(f"Outreach {agent_id} → {person_name} via {message['delivered_via']} ({source}): {text[:60]}")
         return message
 
-    @staticmethod
-    async def _name_known_by(other_agent_id: str, my_agent_id: str) -> str:
-        """对方（另一个 agent）的关系表里，记录的 kind=agent 且 agent_id 是我的那个名字"""
-        for name, rel in (await relationship_repository.load_all(other_agent_id)).items():
-            if rel["kind"] == KIND_AGENT and rel["agent_id"] == my_agent_id:
-                return name
-        return my_agent_id
-
-    async def _speak(self, agent_id: str, person_name: str, plan: str) -> str:
+    async def _speak(self, agent_id: str, person_name: str, plan: str,
+                     instinct: Optional[Dict[str, Any]] = None) -> str:
         """用 System3 把要说的意思变成"我"说出口的话，并写入工作记忆"""
-        from app.service.cyber_brain import NEUTRAL_EMOTION, cyber_brain, parse_lies
+        from app.service.cyber_brain import cyber_brain, parse_lies
         speaker_info, _ = await cyber_brain._format_speaker_info(person_name, agent_id)
         _, state_only = subjectivity_service.format_for_prompts(await subjectivity_service.get_context(agent_id))
         working_memory = await prefrontal_lobe_memory.get_context(agent_id)
         raw = await cyber_brain._system3(
-            agent_id, dict(NEUTRAL_EMOTION), plan, working_memory, PROACTIVE_SIGNAL, speaker_info, state_only)
+            agent_id, instinct or dict(PROACTIVE_NO_INSTINCT), plan, working_memory, PROACTIVE_SIGNAL,
+            speaker_info, state_only)
         text, lies = parse_lies(raw)
         if not text:
             return ""

@@ -74,6 +74,8 @@ async def lifespan(app: FastAPI):
         logger.info("MongoDB connected successfully")
         # 创建索引
         await agent_life_event_repository.ensure_indexes()
+        from app.repository.conversation_session_repository import conversation_session_repository
+        await conversation_session_repository.ensure_indexes()
 
     # 旧数据迁移：把旧版本留在 pending_tasks 里的已完成/已取消任务移出（幂等）
     try:

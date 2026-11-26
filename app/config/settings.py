@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     MONGODB_URI: str = "replace-with-yours"
     MONGODB_DB_NAME: str = "cyberbrain"
     MONGODB_COLLECTION_LIFE_EVENT: str = "agent_life_event"
+    MONGODB_COLLECTION_CONVERSATION_SESSION: str = "conversation_session"
 
     # Embedding配置（Qwen via OpenAI-compatible API）
     EMBEDDING_MODEL: str = "text-embedding-v3"

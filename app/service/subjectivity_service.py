@@ -786,6 +786,8 @@ class SubjectivityService:
                     "needs_web_search": bool(result.get("needs_web_search")),
                     # 对话中判断为"现在就该做"：写入后由调用方立即执行（只限有真实执行能力的任务，见 task_executor）
                     "execute_now": bool(result.get("execute_now")),
+                    # 念头的紧迫度（念头转来的待办才有）：到点主动开口时，作为"心里这件事有多重"给 System3
+                    "intensity": ctx.get("intensity"),
                     "created_at": datetime.now().isoformat(),
                     "status": "pending",
                 }
@@ -972,6 +974,18 @@ class SubjectivityService:
         },
     }
 
+    # 对话里答应的事要不要"之后专门去找对方"。不用 NEEDS_INTERACTION_QUESTION（"需不需要另一个人参与"）：
+    # 约好一起去看银杏当然需要对方参与，于是被判成要联系，执行时变成主动发一句"我到了""我记着呢"；
+    # 可约好一起做的事到时候人在场就行，需要专门联系的是发东西、告诉结果、提醒、转达这类
+    DIALOGUE_CONTACT_QUESTION = {
+        "type": "choice",
+        "instructions": "做这件事时，Agent之后要不要专门去联系对方（发消息、打电话、把东西发过去、告诉对方结果、提醒对方）？",
+        "criteria": {
+            "yes": "要：这件事的结果、东西或提醒得由Agent送到对方那里，不专门联系对方就做不成",
+            "no": "不用：Agent自己做就行；或者是约好一起做、见面的事，到时候人到场就行",
+        },
+    }
+
     async def _thought_funnel(self, content: str, ctx: Dict, can_web: bool = False) -> Optional[Dict]:
         """
         念头 → 待办：一次 System One 请求同时判断"是否转待办""是否要找人"和"是否需要联网"（只在有联网能力时问）。
@@ -1042,13 +1056,18 @@ class SubjectivityService:
         questions = {
             "has_commitment": {
                 "type": "choice",
-                "instructions": "Agent是否承诺了需要后续完成的待办任务？",
+                "instructions": "Agent是否承诺了之后要去做的一件事？",
                 "criteria": {
-                    "yes": "说话人明确请求Agent完成某个行动（做、汇报、提交、联系等） 且 Agent明确承诺（好的/我会/可以/记住了）",
-                    "no": "闲聊、询问情况、让对方继续说话、Agent拒绝、已完成的事、无明确承诺、纯粹的说明请求"
+                    "yes": "对方请Agent之后去做一件事（做、发、查、问、提醒、联系、带东西等），或Agent自己说了之后要去做；"
+                           "Agent明确答应了，而且是当真的、做得到的事",
+                    # 仿真里斗嘴时的"行啊！堆二百五十六万层煎蛋"、当面的"我现在就掏"都被记成了待办，
+                    # 到点再主动发消息去"兑现"，对话越聊越闹
+                    "no": "闲聊、询问、附和；斗嘴、开玩笑、打赌时的夸张说法或做不到的事（话说得再肯定也不算）；"
+                          "此刻当场就在做、或者马上当面就做的动作；只是确认已经约好的见面或安排；"
+                          "\"改天\"\"有空\"这类没有着落的客气话；拒绝；已经做完的事",
                 }
             },
-            "needs_interaction": self.NEEDS_INTERACTION_QUESTION,
+            "needs_interaction": self.DIALOGUE_CONTACT_QUESTION,
         }
         if can_web:
             questions["needs_web_search"] = self.NEEDS_WEB_SEARCH_QUESTION
